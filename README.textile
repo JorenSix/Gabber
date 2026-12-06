@@ -14,9 +14,9 @@ While the gaborator allows reversible transforms, only a forward transform (from
 
 h2. Live demo
 
-If you have a device with a microphone, go to the "Gabber live demo":https://jorensix.github.io/Gabber/ to try it out. If all goes well it should look similar to the screenshot below:
+Try the "Gabber live demo":https://jorensix.github.io/Gabber/ or open the "pitch tracker":https://jorensix.github.io/Gabber/pitch.html shown below.
 
-!./media/gabber_constant_q_in_the_browser.png(Gabber Constant-Q transform in the browser)!:https://jorensix.github.io/Gabber/
+!./media/gabber_constant_q_in_the_browser.png(Gabber pitch tracker with a pitch density estimate beside the constant-Q spectrogram)!:https://jorensix.github.io/Gabber/pitch.html
 
 
 h2. Contents of this repository & Building
