@@ -58,14 +58,14 @@ class PitchPanel {
         const hz = document.getElementById('pitch_hz'), noteLabel = document.getElementById('pitch_note');
         if (this.current) {
             const midi = FrequencyAxis.midi(value.hz), rounded = Math.round(midi), cents = (midi-rounded)*100;
-            hz.textContent = `${value.hz.toFixed(2)} Hz`;
-            noteLabel.textContent = `${name(rounded)} · MIDI ${midi.toFixed(2)} · ${(midi*100).toFixed(0)} MIDI cents`;
-            document.getElementById('pitch_detail').textContent = `${cents>=0?'+':''}${cents.toFixed(1)} cents from ${name(rounded)} · ${(value.confidence*100).toFixed(0)}% periodicity`;
+            hz.textContent = `${value.hz.toFixed(2).padStart(7)} Hz`;
+            noteLabel.textContent = `${name(rounded).padEnd(3)} · MIDI ${midi.toFixed(2).padStart(6)} · ${(midi*100).toFixed(0).padStart(5)} MIDI cents`;
+            document.getElementById('pitch_detail').textContent = `${((cents>=0?'+':'')+cents.toFixed(1)).padStart(5)} cents from ${name(rounded).padEnd(3)} · ${(value.confidence*100).toFixed(0).padStart(3)}% periodicity`;
         } else {
-            hz.textContent = '— Hz';noteLabel.textContent = 'No reliable pitch';
+            hz.textContent = '      — Hz';noteLabel.textContent = 'No reliable pitch';
             document.getElementById('pitch_detail').textContent = '55–2000 Hz';
         }
-        document.getElementById('recent_pitches').textContent = this.trail.map(item => `${name(item.note)} ${item.hz.toFixed(1)} Hz`).join(' · ') || 'No detections yet';
+        document.getElementById('recent_pitches').textContent = this.trail.map(item => `${name(item.note)} ${item.hz.toFixed(1).padStart(6)} Hz`).join(' · ') || 'No detections yet';
     }
     pitchAgeGradient(ctx, rect, bins, bandwidth) {
         const gradient = ctx.createLinearGradient(0, rect.y, 0, rect.y + rect.height);
