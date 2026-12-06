@@ -6,12 +6,6 @@ class Gabber {
 
           this.audioContext = new AudioContext();
 
-          this.midiKeyStart = midiKeyStart;
-          this.midiKeyStop = midiKeyStop;
-          this.midiKeyRange = this.midiKeyStop - this.midiKeyStart;
-
-          console.log("Midi key start ",this.midiKeyStart," midi key stop ",this.midiKeyStop);
-
           this.magInfo = new Map();
 
           this.max_t_index = -100000;
@@ -61,10 +55,7 @@ class Gabber {
                 //console.log(data[data.length-1]);
                 this.new_data = true;
               } else if (data['bin_centers']){
-                this.bin_centers = data['bin_centers'];
                 this.frequencies = data['frequencies'];
-                this.ff_max_index = data['ff_max_index'];
-                this.ff_min_index = data['ff_min_index'];
               } else {
                 console.error("Unknown message type",data);
               }
@@ -86,24 +77,8 @@ class Gabber {
         return 440.0 * Math.pow(2,(midiKey-69)/12)
     }
 
-    hzToMidiKey(frequencyInHz){
-        return 69 + 12 * this.logBase(frequencyInHz/440.0,2);
-    }
-
-    logBase(val, base) {
-        return Math.log(val) / Math.log(base);
-    }
-
-    midiKeyToBinIndex(midiKey){
-        let frequencyBinSizeInHz = this.audioCtx.sampleRate / this.analyser.frequencyBinCount / 2 ;
-        let freqInHz = this.midiKeyToHz(midiKey);
-        //let frequencyBinSizeInHz = this.audioCtx.sampleRate / this.analyser.frequencyBinCount / 2 ;
-        return Math.round( (freqInHz - frequencyBinSizeInHz/2.0) / frequencyBinSizeInHz)
-    }
-
-
     transformFrequencyData(){
-      if (!this.bin_centers) return;
+      if (!this.frequencies) return;
       
       if (!this.new_data) return;
       this.new_data = false;
