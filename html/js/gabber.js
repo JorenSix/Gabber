@@ -44,7 +44,7 @@ class Gabber {
                     }
                     if(!this.magInfo.has(t_in_blocks)){
 
-                      let array = new Array(this.ff_min_index - this.ff_max_index);
+                      let array = new Array(this.frequencies.length);
                       array.fill(0.0);
                       this.magInfo.set(t_in_blocks,array);
                     }
@@ -62,6 +62,7 @@ class Gabber {
                 this.new_data = true;
               } else if (data['bin_centers']){
                 this.bin_centers = data['bin_centers'];
+                this.frequencies = data['frequencies'];
                 this.ff_max_index = data['ff_max_index'];
                 this.ff_min_index = data['ff_min_index'];
               } else {
@@ -108,7 +109,7 @@ class Gabber {
       this.new_data = false;
 
       if( !this.transformedFrequencyArray )
-        this.transformedFrequencyArray = new Uint8Array(this.ff_min_index - this.ff_max_index);
+        this.transformedFrequencyArray = new Uint8Array(this.frequencies.length);
 
       let t_index = this.max_t_index - 3;
       this.max_mag = this.max_mag * 0.93;
@@ -142,15 +143,16 @@ class Gabber {
         if (!this.transformedFrequencyArray) return;
 
         const n = this.transformedFrequencyArray.length;
-        const spectro = glsl({size:[n, 1], format:'r8', data:this.transformedFrequencyArray, tag:'spectro'});
+        const spectro = glsl({size:[n, 1], format:'r8', data:this.transformedFrequencyArray, tag:'spectro', wrap:'edge'});
         const history = glsl({spectro}, 'I.y>0 ? Src(I-ivec2(0,1)) : spectro(ivec2(I.x,0))',
-                             {size:[n,400], story:2, wrap:'mirror'});
-        glsl({history:history[0], Mesh:history[0].size, DepthTest:2, Perspective:perspective, Aspect:'cover'}, `
+                             {size:[n,400], story:2, wrap:'edge'});
+        glsl({history:history[0], Mesh:[n-1,399], binCount:n, Clear:1, DepthTest:2, Perspective:perspective}, `
         varying float z;
 
         //VERT
         vec4 vertex() {
-            z = history(UV).r;
+            vec2 sampleUV = vec2((UV.x * (binCount - 1.0) + 0.5) / binCount, UV.y);
+            z = history(sampleUV).r;
 
             //flip x and y axis to go from left to right
             float x = UV.y * 2.0 - 1.0;
@@ -159,7 +161,9 @@ class Gabber {
             float z_val = (z - 0.5) * 0.5;
             float alpha = 1.0;
 
-            vec4 pos = vec4(x , y , z_val , alpha);
+            // SwissGL subtracts z * Perspective from w after vertex().
+            // Compensate y so frequency rows stay fixed in screen space.
+            vec4 pos = vec4(x, y * (alpha - z_val * Perspective), z_val, alpha);
 
             return pos;
         }
@@ -168,13 +172,13 @@ class Gabber {
         void fragment() {
             vec3 mincolor = vec3(1.0, 1.0, 1.0);
             vec3 maxcolor = vec3(0.1, 0.1, 0.1);
-            float magnitudeValue = z * 2.0;
+            float magnitudeValue = clamp(z, 0.0, 1.0);
 
             //lineair interpolation between two values
             //https://docs.gl/sl4/mix
 
             vec3 c = mix(mincolor, maxcolor, magnitudeValue);
-            out0 = vec4(c, 2.0);
+            out0 = vec4(c, 1.0);
         }`);
         
     }
