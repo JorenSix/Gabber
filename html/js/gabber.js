@@ -208,7 +208,7 @@ class Gabber {
             float seconds = UV.y * duration;
             float line = abs(fract(seconds + 0.5) - 0.5);
             if (depth > 0.01 && line < fwidth(seconds) * 0.7)
-                c = mix(c, vec3(0.55, 0.65, 0.66), 0.35 * depth);
+                c = mix(c, vec3(0.55, 0.64, 0.78), 0.35 * depth);
             float pitch = pitches(vec2(0.5, (UV.y * 399.0 + 0.5) / 400.0)).r;
             if (pitch >= 0.0 && abs(UV.x - pitch) < 2.0 / float(View.w))
                 c = mix(vec3(0.94, 0.12, 0.09), vec3(0.10, 0.34, 0.80),

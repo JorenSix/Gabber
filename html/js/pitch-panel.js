@@ -121,8 +121,8 @@ class PitchPanel {
             ctx.strokeStyle='rgb(240,31,23)';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(kde.x,y);ctx.lineTo(kde.x+kde.width,y);ctx.stroke();
         }
         ctx.restore();
-        ctx.fillStyle='#52666b';ctx.textAlign='left';ctx.font='10px system-ui';
+        ctx.fillStyle='#50627c';ctx.textAlign='left';ctx.font='10px system-ui';
         ctx.fillText('Density',kde.x,rect.y+rect.height+17);
-        ctx.fillStyle='#52666b';ctx.fillText('Recent 5 s',kde.x,rect.y+rect.height+31);
+        ctx.fillStyle='#50627c';ctx.fillText('Recent 5 s',kde.x,rect.y+rect.height+31);
     }
 }

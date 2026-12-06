@@ -102,19 +102,19 @@ function drawOverlay(rect) {
     const ctx = labelsContext, unit = unitSelect.value, bins = frequencies();
     ctx.clearRect(0, 0, labelsCanvas.clientWidth, labelsCanvas.clientHeight);
     ctx.font = '12px system-ui'; ctx.lineWidth = 1; ctx.setLineDash([]);
-    ctx.fillStyle = '#52666b'; ctx.textAlign = 'left';
+    ctx.fillStyle = '#50627c'; ctx.textAlign = 'left';
     const heading = {hz:'Hz (log)',midi:'MIDI note',cents:'MIDI cents'}[unit];
     if(pitchPanel) {
         ctx.fillText(heading,8,16);
         ctx.fillText('Pitch KDE',rect.kde.x,16);
         ctx.fillText('Gaborator · pitch trace',rect.x,16);
         pitchPanel.drawKDE(ctx,rect,bins,rect.kde);
-        ctx.fillStyle = '#52666b';
+        ctx.fillStyle = '#50627c';
     } else ctx.fillText('Frequency · '+heading,rect.x,16);
     ctx.textAlign = 'right';
     for (const tick of FrequencyAxis.ticks(bins, rect.height, unit)) {
         const y = rect.y + FrequencyAxis.yAt(tick.hz, rect.height, bins);
-        ctx.strokeStyle = '#e3e9eb'; ctx.beginPath(); ctx.moveTo(rect.kde?.x || rect.x, y); ctx.lineTo(rect.x + rect.width, y); ctx.stroke();
+        ctx.strokeStyle = '#e4eaf5'; ctx.beginPath(); ctx.moveTo(rect.kde?.x || rect.x, y); ctx.lineTo(rect.x + rect.width, y); ctx.stroke();
         ctx.fillText(tick.label, (rect.kde?.x || rect.x) - 10, y + 4);
     }
     const duration = gabber?.audioContext ? gabber.historyDuration : 399 * 1024 / 48000;
@@ -123,13 +123,13 @@ function drawOverlay(rect) {
         const time = 1 - 2 * tick.age / duration;
         const projected = time * (1 - 0.4 * perspective) - 0.35 * perspective;
         const x = rect.x + rect.width * (projected + 1) / 2;
-        ctx.strokeStyle = '#d1dce0'; ctx.beginPath(); ctx.moveTo(x,rect.y+rect.height);ctx.lineTo(x,rect.y+rect.height+5);ctx.stroke();
+        ctx.strokeStyle = '#d1dcef'; ctx.beginPath(); ctx.moveTo(x,rect.y+rect.height);ctx.lineTo(x,rect.y+rect.height+5);ctx.stroke();
         // Keep labels within the plot's full canvas bounds.
         const labelX = Math.max(25, Math.min(labelsCanvas.clientWidth - 16, x));
         ctx.fillText(tick.label, labelX, rect.y + rect.height + 20);
     }
     ctx.textAlign = 'left'; ctx.fillText('Time relative to latest audio (s)', rect.x, rect.y + rect.height + 39);
-    ctx.strokeStyle = '#a8b8bd';ctx.strokeRect(rect.x,rect.y,rect.width,rect.height);
+    ctx.strokeStyle = '#a8b9d1';ctx.strokeRect(rect.x,rect.y,rect.width,rect.height);
     const bounds = labelsCanvas.getBoundingClientRect();
     const x = lastPointer && lastPointer.x - bounds.left, y = lastPointer && lastPointer.y - bounds.top;
     if (!lastPointer || x < rect.x || x > rect.x+rect.width || y < rect.y || y > rect.y+rect.height) {
@@ -143,12 +143,12 @@ function drawOverlay(rect) {
     const age = gabber?.timeAt(screenX,screenY,perspective) ?? duration * Math.max(0, Math.min(1,(1-timePosition)/2));
     const label = FrequencyAxis.format(hz) + (unit === 'hz' ? '' : ` · ${FrequencyAxis.format(hz,unit)}`);
     readout.textContent = `${label} · −${age.toFixed(2)} s`;
-    ctx.strokeStyle = '#147d79';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(rect.x,y);ctx.lineTo(rect.x+rect.width,y);ctx.stroke();ctx.setLineDash([]);
+    ctx.strokeStyle = '#1a57cc';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(rect.x,y);ctx.lineTo(rect.x+rect.width,y);ctx.stroke();ctx.setLineDash([]);
     ctx.font = '12px ui-monospace, monospace';ctx.textAlign = 'left';
     const labelWidth = ctx.measureText(label).width + 16;
     const left = Math.max(rect.x,Math.min(x+12,rect.x+rect.width-labelWidth));
     const top = Math.max(rect.y+2,y-30);
-    ctx.fillStyle = '#e6f4f2';ctx.fillRect(left,top,labelWidth,24);ctx.fillStyle = '#145d59';ctx.fillText(label,left+8,top+16);
+    ctx.fillStyle = '#eaf1ff';ctx.fillRect(left,top,labelWidth,24);ctx.fillStyle = '#163f88';ctx.fillText(label,left+8,top+16);
 }
 function render() {
     const dpr = resizeCanvases(), rect = plotRect();
