@@ -12,9 +12,9 @@ While the gaborator allows reversible transforms, only a forward transform (from
 
 h2. Live demo
 
-If you have a device with a microphone, go to the "Gabber live demo":https://0110.be/attachment/cors/2023.02-gabber/gabber.html to try it out. If all goes well it should look similar to the screenshot below:
+If you have a device with a microphone, go to the "Gabber live demo":https://jorensix.github.io/Gabber/ to try it out. If all goes well it should look similar to the screenshot below:
 
-!./media/gabber_constant_q_in_the_browser.png(Gabber Constant-Q transform in the browser)!:https://0110.be/attachment/cors/2023.02-gabber/gabber.html
+!./media/gabber_constant_q_in_the_browser.png(Gabber Constant-Q transform in the browser)!:https://jorensix.github.io/Gabber/
 
 
 h2. Contents of this repository & Building
@@ -65,3 +65,5 @@ h2. Views and pitch tracking
 Pitch detection uses a monophonic waveform YIN estimator (55–2000 Hz), independently of Gaborator's constant-Q spectrum. It reports Hz, note, MIDI cents, tuning offset and periodicity; silence and uncertain inputs display no reliable pitch. The spectrum has analysis latency; its pitch trail is aligned by sample timestamps. Audio files stay local in the browser.
 
 The pitch-view interaction and shared-axis KDE are inspired by the "HTML5 spectrogram with pitch estimation":https://0110.be/posts/HTML5_spectrogram_on_canvas_with_pitch_estimation.
+
+GitHub Pages serves @docs/@ on @master@. Run @make pages@ after changing browser assets and commit the refreshed build. Run @make emcc@ first when rebuilding the native analyzer or its worklet wrapper.
