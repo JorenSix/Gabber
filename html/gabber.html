@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <title>Gabber · Constant-Q spectrogram</title>
+<link rel="icon" type="image/svg+xml" href="gabber-mark.svg">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="gabber.css">
@@ -12,7 +13,7 @@
 <body>
 <div id="viewport">
 <main>
-<header><h1>Gabber</h1><a href="pitch.html">Pitch tracker</a><a href="visualizer.html">Visualizer</a><span>Constant-Q spectrogram</span><button id="settings_toggle" aria-controls="settings" aria-expanded="false">Settings</button></header>
+<header><h1><img class="gabber-mark" src="gabber-mark.svg" width="36" height="36" alt="">Gabber</h1><a href="pitch.html">Pitch tracker</a><a href="visualizer.html">Visualizer</a><span>Constant-Q spectrogram</span><button id="settings_toggle" aria-controls="settings" aria-expanded="false">Settings</button></header>
 <div id="plot" aria-label="Spectrogram: frequency vertically, time horizontally"><canvas id="c"></canvas><canvas id="d"></canvas></div>
 <output aria-live="off" id="readout" aria-label="Frequency under pointer">Hz · move over chart</output>
 </main>

@@ -1,6 +1,8 @@
 
 h1. Gabber -  High resolution spectral transforms for the web
 
+<img src="./html/gabber-mark.svg" width="180" height="156" alt="Gabber wizard holding an audio waveform">
+
 This library makes fine grained constant-Q spectral representations of audio signals easy in the browser. The spectral transform can be visualized or further processed in a (Music Information Retrieval) processing chain.
 
 The calculation of a "Gabor transform":https://en.wikipedia.org/wiki/Gabor_transform is done by a C++ library named "Gaborator":http://gaborator.com. A WASM bridge to the C++ Gaborator is provided here.

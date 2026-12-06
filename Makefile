@@ -33,6 +33,6 @@ clean:
 pages:
 	mkdir -p docs/js
 	cp html/gabber.html docs/index.html
-	cp html/gabber.html html/pitch.html html/visualizer.html html/gabber.css docs/
+	cp html/gabber.html html/pitch.html html/visualizer.html html/gabber.css html/gabber-mark.svg docs/
 	cp html/js/swissgl.js html/js/frequency-axis.js html/js/gabber.js html/js/gabber-ui.js html/js/gabber-bridge-processor.js html/js/pitch-* docs/js/
 	touch docs/.nojekyll

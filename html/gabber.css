@@ -3,7 +3,7 @@ body {margin:0;color:#18253b;background:#f4f6fb;font:14px system-ui,sans-serif;o
 #viewport {height:100dvh;display:grid;grid-template-columns:minmax(0,1fr) 10px var(--settings-width,280px);background:#fff}
 main {min-width:0;min-height:0;display:flex;flex-direction:column}
 header {display:flex;flex-wrap:wrap;align-items:baseline;gap:14px;padding:20px 24px 8px}
-h1 {font-size:21px;margin:0;letter-spacing:-.6px}
+h1 {display:inline-flex;align-items:center;gap:8px;font-size:21px;margin:0;letter-spacing:-.6px}
 header a {font-size:12px;color:#194da8;text-underline-offset:3px}
 header span {font-size:12px;color:#5f7189}
 #plot {position:relative;flex:1;min-height:120px}
