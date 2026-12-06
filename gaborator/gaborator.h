@@ -1,15 +1,13 @@
 //
-// Constant Q spectrum analysis and resynthesis
+// Constant Q spectrum analysis and synthesis
 //
-// Copyright (C) 2015-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2015-2024 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
 
 #ifndef _GABORATOR_GABORATOR_H
 #define _GABORATOR_GABORATOR_H
-
-#define __STDC_LIMIT_MACROS
 
 #include <assert.h>
 #include <errno.h>
@@ -19,22 +17,28 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include <iostream>
-
 #include <algorithm>
 #include <complex>
 #include <limits>
 #include <map>
+#include <memory>
 #include <typeinfo>
+#include <vector>
 
+#include "gaborator/affine_transform.h"
 #include "gaborator/fft.h"
 #include "gaborator/gaussian.h"
-#include "gaborator/affine_transform.h"
+#include "gaborator/mel.h"
 #include "gaborator/pod_vector.h"
 #include "gaborator/pool.h"
+#include "gaborator/mel.h"
 #include "gaborator/ref.h"
 #include "gaborator/vector_math.h"
 
+
+#ifndef GABORATOR_N_BIG_PLANS
+#define GABORATOR_N_BIG_PLANS 2
+#endif
 
 namespace gaborator {
 
@@ -52,9 +56,20 @@ typedef int64_t slice_index_t;
 // See https://tauday.com/tau-manifesto
 static const double tau = 2.0 * M_PI;
 
+static const double overlap_default = 0.7;
+static const double max_error_default = 1e-5;
+static const int eq_dir_default = 1;
+
+// Square
+
+template <class T>
+T sqr(T x) {
+    return x * x;
+}
+
 // Round up to next higher or equal power of 2
 
-inline int
+static inline int
 next_power_of_two(int x) {
     --x;
     x |= x >> 1;
@@ -89,7 +104,8 @@ static inline unsigned int whichp2(unsigned int v) {
 // Floor division: return the integer part of a / b
 // rounded down (not towards zero).  For positive b only.
 
-inline int64_t floor_div(int64_t a, int64_t b) {
+static inline int64_t
+floor_div(int64_t a, int64_t b) {
     assert(b > 0);
     if (a >= 0)
         return a / b;
@@ -110,6 +126,11 @@ sane_fmod(double a, double b) {
     return m;
 }
 
+static inline bool
+integerp(double x) {
+    return x == floor(x);
+}
+
 // Do an arithmetic left shift of a 64-bit signed integer.  This is
 // what a << b ought to do, but according to the C++11 draft (n3337),
 // section 5.8, that invokes undefined behavior when a is negative.
@@ -128,9 +149,17 @@ shift_left(int64_t a, unsigned int b) {
         return (((uint64_t) a) << b);
 }
 
+// Return a >> b where the discarded bits must all be zeros
+
+template <class T>
+static inline T shift_right_exact(T a, int b) {
+    assert((a & ((1 << b) - 1)) == 0);
+    return a >> b;
+}
+
 // Convert between complex types
 
-template<class T, class U>
+template <class T, class U>
 complex<T> c2c(complex<U> c) { return complex<T>(c.real(), c.imag()); }
 
 // Convert a sequence of complex values to real
@@ -141,6 +170,34 @@ O complex2real(I b, I e, O o) {
         *o++ = (*b++).real();
     }
     return o;
+}
+
+// Assignment operator like versions of std::min and std::max
+
+template <class T>
+void set_min(T &a, const T &b) {
+    a = std::min(a, b);
+}
+
+template <class T>
+void set_max(T &a, const T &b) {
+    a = std::max(a, b);
+}
+
+template <class T>
+struct resource_pool {
+    typedef complex<T> C;
+    // Complex FFTs
+    pool<fft<C *>, int> ft;
+    // Real FFTs
+    pool<rfft<C *>, int> rft;
+};
+
+template <class T>
+resource_pool<T> *
+default_resource_pool() {
+    static resource_pool<T> shared;
+    return &shared;
 }
 
 // A vector-like object that allows arbitrary integer indices
@@ -155,11 +212,14 @@ O complex2real(I b, I e, O o) {
 
 template <class T, class I = int>
 struct range_vector {
+    typedef T value_type;
+    typedef I index_type;
+
     range_vector() {
         init_bounds();
     }
-    range_vector(const range_vector &) = default;
-    range_vector &operator=(const range_vector &rhs) = default;
+    range_vector(const range_vector &) = delete;
+    range_vector &operator=(const range_vector &rhs) = delete;
     range_vector(range_vector &&rhs):
         v(std::move(rhs.v)),
         lower(rhs.lower),
@@ -221,6 +281,16 @@ public:
         return *unchecked_get(i);
     }
 
+    // For compatibility with existing array algorithms; not currently
+    // used by the Gaborator itself
+    T &
+    operator[](I i) {
+        return get_or_create(i);
+    }
+    const T &
+    operator[](I i) const {
+        return get_existing(i);
+    }
 private:
     void extend(I i) {
         I new_lower = lower;
@@ -293,59 +363,47 @@ static inline unsigned fat_part(unsigned int fftsize) {
 
 // Per-band, per-plan data
 
-template<class T>
+template <class T>
 struct band_plan {
     typedef complex<T> C;
     unsigned int sftsize; // Size of "short FFT" spanning the band
     unsigned int sftsize_log2; // log2(sftsize)
     fft<C *> *sft; // Fourier transform for windows, of size sftsize
-    std::vector<T> kernel; // Frequency-domain filter kernel
-    std::vector<T> dual_kernel; // Dual of the above
-    pod_vector<C> shift_kernel; // Complex exponential for fractional frequency compensation
-    pod_vector<C> shift_kernel_conj; // Conjugate of the above
-    int fq_offset_int; // Frequency offset in bins (big-FFT bin of left window edge)
+    // Frequency domain kernels for analysis and synthesis direction
+    struct dir_t {
+        // Analysis/reconstruction filter
+        std::vector<T> kernel;
+        // Complex exponential for fractional frequency compensation
+        pod_vector<C> shift_kernel;
+    } dir[2];
+    // Frequency offset in bins (big-FFT bin of left window edge).
+    // Can be negative.
+    int fq_offset_int;
     double center; // Center frequency in units of FFT bins
     int icenter; // Center frequency rounded to nearest integer FFT bin
 };
 
-// Frequency band parameters shared between octaves
-
-template<class T>
-struct band_params: public refcounted {
-    typedef complex<T> C;
-    bool dc; // True iff this is the lowpass (DC) band
-    double ff; // Center (bp) or corner (lp) frequency in units of the sampling frequency
-    double ffsd; // Standard deviation of the bandpass Gaussian, as fractional frequency
-    unsigned int step; // Signal samples per coefficient sample
-    unsigned int step_log2; // log2(step)
-    double ff_support; // Filter support in frequency domain
-    double time_support; // Filter support in time domain, in octave subsamples
-    std::vector<band_plan<T>> anl_plans;
-    std::vector<band_plan<T>> syn_plans;
-};
-
-// Downsampling parameters.  These have some similarity to band
-// parameters, but only some.  For example, these may use a real
-// rather than complex FFT for the "short FFT".
+// Frequency band parameters shared between the octaves in a zone
 
 template <class T>
-struct downsampling_params {
-    typedef complex<T> C;
-    unsigned int sftsize;
-    std::vector<T> kernel; // Frequency-domain filter kernel
-    std::vector<T> dual_kernel;
-#if GABORATOR_USE_REAL_FFT
-    rfft<C *> *rsft;
-#else
-    fft<C *> *sft;
-#endif
+struct band_params: public refcounted {
+    bool dc; // True iff this is the lowpass (DC) band
+    double ff; // Center (bp) or corner (lp) frequency in units of the sample rate
+    double ffsd; // Standard deviation of the bandpass Gaussian, as fractional frequency
+    int step_log2; // log2(octave subsamples per coefficient)
+    double ff_support; // Filter support in frequency domain
+    // Per-direction part
+    struct {
+        double time_support; // Filter support in time domain, in octave subsamples
+        std::vector<band_plan<T>> plans;
+    } dir[2];
 };
 
 // Forward declarations
-template<class T> struct analyzer;
-template<class T> struct zone;
-template<class T, class C = complex<T>> struct coefs;
-template<class C> struct sliced_coefs;
+template <class T> struct analyzer;
+template <class T> struct zone;
+template <class T, class C = complex<T>> struct coefs;
+template <class C> struct sliced_coefs;
 template <class T, class OI = complex<T> *, class C = complex<T>>
     struct row_source;
 template <class T, class II = complex<T> *, class C = complex<T>>
@@ -353,60 +411,25 @@ template <class T, class II = complex<T> *, class C = complex<T>>
 template <class T, class II = complex<T> *, class C = complex<T>>
     struct row_add_dest;
 
-// Abstract class for tracking changes to a coefficient set.
-// This may be used for updating a resolution pyramid of
-// magnitude data.
+struct coefs_meta;
 
-template<class T>
-struct shadow {
-    virtual ~shadow() { }
-    virtual void update(const coefs<complex<T>> &msc,
-                        sample_index_t i0, sample_index_t i1) = 0;
-    // Deprecated
-    virtual void update(int oct, int ze, const sliced_coefs<complex<T>> &sc,
-                        slice_index_t sli0, slice_index_t sli1) = 0;
-};
-
-// Per-band coefficient metadata, shared between octaves.
+// Per-band coefficient metadata
 
 struct band_coefs_meta {
-    unsigned int slice_len; // Number of coefficients per slice
-    unsigned short slice_len_log2; // Log2 of the above
-    // Log2 of the downsampling factor of the coefficients in
-    // this band relative to the signal samples.  The value
-    // applies as such in the top octave; in other octaves,
-    // the octave number needs to be added.
-    unsigned short step_log2;
-    // Offset of the beginning of this band in the data array
-    unsigned int band_offset;
-};
-
-// Per-zone coefficient metadata.  This contains information
-// describing an "oct_coefs" structure that is common to many
-// instances and should not be duplicated in each one.
-
-struct zone_coefs_meta {
-    typedef std::vector<band_coefs_meta> band_vector;
-    void init(const band_vector &bands_) {
-        bands = bands_;
-        unsigned int offset = 0;
-        for (band_coefs_meta &b: bands) {
-            b.band_offset = offset;
-            offset += b.slice_len;
-        }
-        total_size = offset;
-    }
-    band_vector bands;
-    // Total size of data array (in elements, not bytes)
-    unsigned int total_size;
+    int oct; // Octave / band group
+    int obno; // Band number within group
 };
 
 // Per-octave coefficient metadata.
 // Cf. struct octave
 
 struct oct_coefs_meta {
-    zone_coefs_meta *z;
-    unsigned int n_bands_above; // Total number of bands in higher octaves
+    coefs_meta *cmeta; // Back pointer
+    int step_log2;
+    unsigned int n_bands; // Number of bands in this octave
+    // The total number of bands in higher-frequency groups;
+    // also the first band number in this group.
+    unsigned int n_bands_above;
 };
 
 // Coefficient metadata for multirate coefficients.
@@ -414,73 +437,45 @@ struct oct_coefs_meta {
 struct coefs_meta: public refcounted {
     coefs_meta() = default;
     coefs_meta(const coefs_meta &) = delete;
-    unsigned int n_octaves;
-    unsigned int n_bands_total;
-    unsigned int bands_per_octave;
-    unsigned int slice_len; // octave subsamples per slice
-    std::vector<zone_coefs_meta> zones;
+    int n_octaves;
+    unsigned int n_bands_total; // mirrors bands.size()
+    unsigned int n_bandpass_bands_total;
+    int slice_len_log2; // log2(coefficient samples per slice)
+    std::vector<band_coefs_meta> bands;
     std::vector<oct_coefs_meta> octaves;
 };
 
-// Split a "global band number" gbno into an octave and band
-// number within octave ("obno").
+// Split a global band number "gbno" into an octave number "oct" and a
+// band number within the octave "obno" per the coefficient octave
+// structure.
 //
-// Global band numbers start at 0 for the band at or close to
-// fs/2, and increase towards lower frequencies.
+// Global band numbers start at 0 for the band at or close to fs/2,
+// and increase towards lower frequencies.
 //
 // Include the DC band if "dc" is true.
 // Returns true iff gbno is valid.
 
 static inline bool
-bno_split(const coefs_meta &meta, int gbno, int &oct, unsigned int &obno, bool dc) {
-    if (gbno < 0) {
-        // Above top octave
+bno_split(const coefs_meta &meta, int gbno, int &oct, unsigned int &obno,
+          bool dc)
+{
+    if (gbno < 0 || gbno >= (int) meta.bands.size())
         return false;
-    } else if (gbno >= (int)meta.n_bands_total - 1) {
-        // At or below DC
-        if (gbno == (int)meta.n_bands_total - 1) {
-            // At DC
-            if (dc) {
-                oct = meta.n_octaves - 1;
-                obno = 0;
-                return true;
-            } else {
-                return false;
-            }
-        } else {
-            // Below DC
-            return false;
-        }
-    } else {
-        // Within bandpass region
-        // Start by determining the octave
-        int n_bands_top_octave = (int)meta.octaves[0].z->bands.size();
-        if (gbno < n_bands_top_octave) {
-            // Top octave
-            oct = 0;
-            obno = n_bands_top_octave - 1 - gbno;
-            return true;
-        }
-        gbno -= n_bands_top_octave;
-        int oct_tmp = 1 + gbno / meta.bands_per_octave;
-        int obno_tmp = gbno % meta.bands_per_octave;
-        oct = oct_tmp;
-        // Now determine the band within the octave.
-        // obno_tmp counts down, but obno counts up.
-        obno = (unsigned int)meta.octaves[oct_tmp].z->bands.size() - 1 - obno_tmp;
-        return true;
-    }
+    if (! dc && gbno >= (int) meta.n_bandpass_bands_total)
+        return false;
+    const band_coefs_meta &bi(meta.bands[gbno]);
+    oct = bi.oct;
+    obno = bi.obno;
+    return true;
 }
 
-// The inverse of bno_split().  Returns a gbno.  The arguments must
-// be valid.
+// The inverse of bno_split().  Returns a gbno.  The arguments must be
+// valid.
 
 static inline
 int bno_merge(const coefs_meta &meta, int oct, unsigned int obno) {
-    unsigned int n_bands = (unsigned int)meta.octaves[oct].z->bands.size();
-    assert(obno < n_bands);
-    int bno_from_end = n_bands - 1 - obno;
-    return bno_from_end + meta.octaves[oct].n_bands_above;
+    assert(oct < meta.n_octaves);
+    return obno + meta.octaves[oct].n_bands_above;
 }
 
 // Coefficients of a single octave for a single input signal slice.
@@ -488,31 +483,31 @@ int bno_merge(const coefs_meta &meta, int oct, unsigned int obno) {
 // be e.g. unsigned int to store cluster numbers, or float to store
 // magnitudes.
 
-template<class C>
-struct oct_coefs: public refcounted {
-    oct_coefs(const zone_coefs_meta &zmeta_, bool clear_ = true):
-        zmeta(zmeta_),
-        data(zmeta.total_size),
+template <class C>
+struct oct_coefs {
+    oct_coefs(const oct_coefs_meta &ometa_, bool clear_ = true):
+        ometa(ometa_),
+        data(total_size()),
         bands(*this)
     {
         if (clear_)
             clear();
     }
     oct_coefs(const oct_coefs &) = delete;
+    oct_coefs &operator=(const oct_coefs &rhs) = delete;
+
+    // Size as a number of coefficients, not bytes
+    size_t total_size() const {
+        return ometa.n_bands * (1 << ometa.cmeta->slice_len_log2);
+    }
     uint64_t estimate_memory_usage() const {
-        return zmeta.total_size * sizeof(C) + sizeof(*this);
+        return total_size() * sizeof(C) + sizeof(*this);
     }
     void clear() {
         std::fill(data.begin(), data.end(), C());
     }
-    // Deep copy
-    oct_coefs &operator=(const oct_coefs &rhs) {
-        assert(data.size() == rhs.data.size());
-        memcpy(data.data(), rhs.data.data(), data.size() * sizeof(C));
-        return *this;
-    }
 
-    const zone_coefs_meta &zmeta;
+    const oct_coefs_meta &ometa;
 
     // The data for all the bands are allocated together
     // as a single vector to reduce the number of allocations
@@ -521,9 +516,9 @@ struct oct_coefs: public refcounted {
     struct band_array {
         band_array(oct_coefs &outer_): outer(outer_) { }
         C *operator[](size_t i) const {
-            return outer.data.data() + outer.zmeta.bands[i].band_offset;
+            return outer.data.data() + i * (1 << outer.ometa.cmeta->slice_len_log2);
         }
-        size_t size() const { return outer.zmeta.bands.size(); }
+        size_t size() const { return outer.ometa.n_bands; }
         oct_coefs &outer;
     } bands;
 };
@@ -535,7 +530,7 @@ void add(oct_coefs<C> &a, const oct_coefs<C> &b) {
     size_t n_bands = a.bands.size();
     assert(n_bands == b.bands.size());
     for (size_t obno = 0; obno < n_bands; obno++) {
-        unsigned int len = a.zmeta.bands[obno].slice_len;
+        unsigned int len = 1 << a.ometa.cmeta->slice_len_log2;
         C *band_a = a.bands[obno];
         C *band_b = b.bands[obno];
         for (unsigned int j = 0; j < len; j++) {
@@ -549,14 +544,23 @@ void add(oct_coefs<C> &a, const oct_coefs<C> &b) {
 // This is default constructible so that we can create an array of
 // them, but not usable until "meta" has been set up.
 
-template<class C>
+template <class C>
 struct sliced_coefs {
-    typedef range_vector<ref<oct_coefs<C>>, slice_index_t> slices_t;
+    typedef range_vector<std::unique_ptr<oct_coefs<C>>, slice_index_t> slices_t;
+    sliced_coefs():
+        ometa(0)
+    { }
+    sliced_coefs(const sliced_coefs &) = delete;
+    sliced_coefs(sliced_coefs &&c):
+        ometa(c.ometa),
+        slices(std::move(c.slices))
+    { }
+
     uint64_t estimate_memory_usage() const {
         unsigned int n = 0;
         size_t size_each = 0;
         for (slice_index_t sl = slices.begin_index(); sl < slices.end_index(); sl++) {
-            const ref<oct_coefs<C>> &t = slices.get_existing(sl);
+            const auto &t = slices.get_existing(sl);
             if (t) {
                 if (! size_each)
                     size_each = (size_t)t->estimate_memory_usage();
@@ -568,54 +572,46 @@ struct sliced_coefs {
     void clear() {
         slices.clear();
     }
-    zone_coefs_meta *meta;
+    oct_coefs<C> *make() const {
+        return new oct_coefs<C>(*ometa);
+    }
+    oct_coefs_meta *ometa;
     slices_t slices;
 };
 
-// Get a pointer to an existing existing coefficient slice,
-// or null if one does not exist.  Like get_or_create_coefs(),
-// this hides the distinction between the two types of nonexistence.
+// Get a pointer to an existing coefficient slice, or null if one does
+// not exist.  This hides the distinction between two types of
+// nonexistence: that of slices outside the range of the range_vector,
+// and that of missing slices within the range (having a null ref).
+//
+// The template argument SC can refer to the sliced_coefs type, or
+// some other type of sliced data, such as subsampled audio.
 
-template <class CT>
-oct_coefs<CT> *get_existing_coefs(const sliced_coefs<CT> &sc,
-                                  slice_index_t i)
-{
-    const ref<oct_coefs<CT>> *p = sc.slices.get(i);
+template <class SC>
+typename SC::slices_t::value_type::pointer
+get_existing_ptr(const SC &sc, typename SC::slices_t::index_type i) {
+    // p is a pointer to a smart pointer, or null
+    const typename SC::slices_t::value_type *p = sc.slices.get(i);
+    // If the slice is missing, return null
     if (! p)
         return 0;
+    // Return the value of the smart pointer, which can also be null
     return p->get();
 }
 
-// Get an existing coefficient slice, or create a new one.  Note that
-// this hides the distinction between two types of nonexistence: that
-// of slices outside the range of the range_vector, and that of
-// missing slices within the range (having a null ref).  CT is the
-// coefficient type, which is typically C aka complex<T>, but can be
-// different, for example float to represent magnitudes.
+// Get an existing coefficient slice, or create a new one.  Like
+// get_exising_ptr(), this hides the distinction between slices
+// outside the range of the range_vector and ones having a null ref.
+// The returned pointer is never null.
 
-template <class CT>
-oct_coefs<CT> &get_or_create_coefs(sliced_coefs<CT> &sc, slice_index_t i) {
-    ref<oct_coefs<CT>> &p(sc.slices.get_or_create(i));
-    if (! p)
-        p.reset(new oct_coefs<CT>(*sc.meta));
-    return *p;
-}
-
-// Return the signal sample time corresponding to coefficient sample 0
-// of coefficient slice 0, for slices of length len.  It would be nice
-// if this were zero, but for historical reasons, it's offset by half
-// a slice (corresponding to the analysis fat).
-
-static inline int coef_offset(int len) {
-    return len >> 1;
-}
-
-// Get the base 2 logarithm of the downsampling factor of
-// band "obno" in octave "oct"
-
-static inline int
-band_scale_exp(const zone_coefs_meta &meta, int oct, unsigned int obno) {
-    return meta.bands[obno].step_log2 + oct;
+template <class SC>
+typename SC::slices_t::value_type::pointer
+get_or_create_ptr(SC &sc, typename SC::slices_t::index_type i) {
+    typename SC::slices_t::value_type *p = &(sc.slices.get_or_create(i));
+    // If the smart pointer is null, make it point to a new item
+    if (! *p)
+        p->reset(sc.make());
+    return p->get();
 }
 
 // Return the coefficient index (the time in terms of coefficient
@@ -623,18 +619,18 @@ band_scale_exp(const zone_coefs_meta &meta, int oct, unsigned int obno) {
 // "obno" in octave "oct"
 
 static inline coef_index_t
-coef_time(const zone_coefs_meta &meta, slice_index_t sli, int oct, int obno) {
-    int len = meta.bands[obno].slice_len;
-    return coef_offset(len) + sli * len;
+coef_time(const oct_coefs_meta &ometa, slice_index_t sli, int oct, int obno) {
+    int len = 1 << ometa.cmeta->slice_len_log2;
+    return sli * len;
 }
 
 // Return the sample index (the time in terms of samples) time of
 // coefficient "i" in slice "sli" of band "obno" in octave "oct"
 
 static inline sample_index_t
-sample_time(const zone_coefs_meta &meta, slice_index_t sli, int i, int oct, int obno) {
-    coef_index_t sst = coef_time(meta, sli, oct, obno) + i;
-    return shift_left(sst, band_scale_exp(meta, oct, obno));
+sample_time(const oct_coefs_meta &ometa, slice_index_t sli, int i, int oct, int obno) {
+    coef_index_t sst = coef_time(ometa, sli, oct, obno) + i;
+    return shift_left(sst, ometa.step_log2);
 }
 
 // Multirate sliced coefficients.  These cover an arbitrary time
@@ -644,17 +640,57 @@ sample_time(const zone_coefs_meta &meta, slice_index_t sli, int i, int oct, int 
 //     C coefficient data type
 // Note default for template argument C defined in forward declaration.
 
-template<class T, class C>
+template <class T, class C>
 struct coefs {
     typedef C value_type;
-    coefs(const analyzer<T> &anl_, shadow<T> *shadow_ = 0):
-        octaves(anl_.n_octaves), shadow0(shadow_)
+    coefs(const analyzer<T> &anl_):
+        cmeta(anl_.cmeta_any.get()),
+        octaves(cmeta->n_octaves)
     {
-        meta = anl_.cmeta_any.get();
-        // Set up shortcut pointer to zone metadata in each octave
-        for (unsigned int oct = 0; oct < octaves.size(); oct++)
-            octaves[oct].meta = meta->octaves[oct].z;
+        init();
     }
+#if GABORATOR_COEFS_DEEP_COPY
+    coefs(const coefs<T, C> &c):
+        cmeta(c.cmeta),
+        octaves(c.octaves.size())
+    {
+        init();
+        copy_from(c);
+    }
+    coefs<T, C> &operator=(const coefs<T, C> &c) {
+        clear();
+        copy_from(c);
+        return *this;
+    }
+#else
+    coefs(const coefs<T, C> &c) = delete;
+    coefs<T, C> &operator=(const coefs<T, C> &c) = delete;
+#endif
+    coefs(coefs<T, C> &&c):
+        cmeta(c.cmeta),
+        octaves(std::move(c.octaves))
+    { }
+    coefs<T, C> &operator=(coefs<T, C> &&c) {
+        clear();
+        cmeta = c.cmeta;
+        octaves = std::move(c.octaves);
+        return *this;
+    }
+private:
+    void init() {
+        // Set up shortcut pointer to octave metadata in each octave
+        assert(octaves.size() == cmeta->octaves.size());
+        for (unsigned int oct = 0; oct < octaves.size(); oct++)
+            octaves[oct].ometa = &cmeta->octaves[oct];
+    }
+    void copy_from(const coefs<T> &c) {
+        process([](int b, int64_t t, complex<T> &c0, complex<T> &c1) {
+                    c1 = c0;
+                },
+                INT_MIN, INT_MAX, INT64_MIN, INT64_MAX,
+                const_cast<coefs<T, C> &>(c), *this);
+    }
+public:
     uint64_t estimate_memory_usage() const {
         uint64_t s = 0;
         for (unsigned int oct = 0; oct < octaves.size(); oct++)
@@ -665,34 +701,40 @@ struct coefs {
         for (unsigned int oct = 0; oct < octaves.size(); oct++)
             octaves[oct].clear();
     }
-    coefs_meta *meta;
+    // Metadata describing the structure of the coefficients.
+    coefs_meta *cmeta;
     std::vector<sliced_coefs<C>> octaves;
-    shadow<T> *shadow0;
 };
 
-// Read coefficients i0..i1 of band gbno in msc into buf.
+// Read coefficients i0..i1 of band gbno in msc into dst.
 
 template <class T, class C>
 void read(const coefs<T, C> &msc, int gbno,
-          coef_index_t i0, coef_index_t i1, C *buf)
+          coef_index_t i0, coef_index_t i1, C *dst)
 {
     int oct;
     unsigned int obno; // Band number within octave
-    bool valid = gaborator::bno_split(*msc.meta, gbno, oct, obno, true);
+    bool valid = gaborator::bno_split(*msc.cmeta, gbno, oct, obno, true);
     assert(valid);
-    row_source<T, C *, C>(msc, oct, obno)(i0, i1, buf);
+    row_source<T, C *, C>(msc, oct, obno)(i0, i1, dst);
 }
+
+// Write coefficients from src into coefficients i0..i1 of band gbno
+// in msc.
 
 template <class T, class C>
 void write(coefs<T, C> &msc, int gbno,
-           coef_index_t i0, coef_index_t i1, C *buf)
+           coef_index_t i0, coef_index_t i1, C *src)
 {
     int oct;
     unsigned int obno; // Band number within octave
-    bool valid = gaborator::bno_split(*msc.meta, gbno, oct, obno, true);
+    bool valid = gaborator::bno_split(*msc.cmeta, gbno, oct, obno, true);
     assert(valid);
-    row_dest<T, C *, C>(msc, oct, obno)(i0, i1, buf);
+    row_dest<T, C *, C>(msc, oct, obno)(i0, i1, src);
 }
+
+// Add the coefficients in buf to the coefficients i0..i1 of band gbno
+// in msc.
 
 template <class T, class C>
 void add(coefs<T, C> &msc, int gbno,
@@ -700,7 +742,7 @@ void add(coefs<T, C> &msc, int gbno,
 {
     int oct;
     unsigned int obno; // Band number within octave
-    bool valid = gaborator::bno_split(*msc.meta, gbno, oct, obno, true);
+    bool valid = gaborator::bno_split(*msc.cmeta, gbno, oct, obno, true);
     assert(valid);
     row_add_dest<T, C *, C>(msc, oct, obno)(i0, i1, buf);
 }
@@ -709,12 +751,9 @@ void add(coefs<T, C> &msc, int gbno,
 // factor) of band "gbno".
 
 static inline
-unsigned int band_step_log2(const coefs_meta &meta, int gbno) {
-    int oct;
-    unsigned int obno;
-    bool valid = bno_split(meta, gbno, oct, obno, true);
-    assert(valid);
-    return band_scale_exp(*meta.octaves[oct].z, oct, obno);
+unsigned int band_step_log2(const coefs_meta &cmeta, int gbno) {
+    assert(gbno >= 0 && gbno < (int) cmeta.bands.size());
+    return cmeta.octaves[cmeta.bands[gbno].oct].step_log2;
 }
 
 
@@ -723,10 +762,7 @@ unsigned int band_step_log2(const coefs_meta &meta, int gbno) {
 
 static inline
 coef_index_t t2i_exact(const coefs_meta &meta, int gbno, sample_index_t t) {
-    int shift = band_step_log2(meta, gbno);
-    int64_t mask = ((sample_index_t)1 << shift) - 1;
-    assert((t & mask) == 0);
-    return t >> shift;
+    return shift_right_exact(t, band_step_log2(meta, gbno));
 }
 
 // Read a single coefficient sample at signal time t,
@@ -734,7 +770,7 @@ coef_index_t t2i_exact(const coefs_meta &meta, int gbno, sample_index_t t) {
 
 template <class T, class C>
 C read1t(const coefs<T, C> &msc, int gbno, sample_index_t t) {
-    coef_index_t i = t2i_exact(*msc.meta, gbno, t);
+    coef_index_t i = t2i_exact(*msc.cmeta, gbno, t);
     C c;
     read(msc, gbno, i, i + 1, &c);
     return c;
@@ -745,7 +781,7 @@ C read1t(const coefs<T, C> &msc, int gbno, sample_index_t t) {
 
 template <class T, class C>
 void write1t(coefs<T, C> &msc, int gbno, sample_index_t t, C c) {
-    coef_index_t i = t2i_exact(*msc.meta, gbno, t);
+    coef_index_t i = t2i_exact(*msc.cmeta, gbno, t);
     write(msc, gbno, i, i + 1, &c);
 }
 
@@ -760,18 +796,6 @@ void fftshift(I b, I e) {
         std::swap(*(b + i), *(b + len / 2 + i));
 }
 
-// Given an unsigned index i into an FFT of a power-of-two size
-// "size", return the corresponding signed index, ranging from -size/2
-// to size/2-1.  This is equivalent to sign extension of an integer of
-// log2(size) bits; see Hacker's Delight, page 18.  This can be used
-// to convert an FFT index into a frequency (positive or negative;
-// note that Nyquist is considered negatitive = -fs/2).
-
-static inline int signed_index(unsigned int i, unsigned int size) {
-    unsigned int t = size >> 1;
-    return (i ^ t) - t;
-}
-
 // Evaluate a Gaussian windowed lowpass filter frequency response.
 // This is the convolution of a rectangle centered at f=0 and a Gaussian,
 // and corresponds to a Gaussian windowed sinc in the time domain.
@@ -780,7 +804,7 @@ static inline int signed_index(unsigned int i, unsigned int size) {
 // response is evaluated at ff.  The frequency response is smooth at
 // f=0 even if the transition bands overlap.
 
-inline double
+static inline double
 gaussian_windowed_lowpass_1(double ff_cutoff, double ff_sd, double ff) {
     return
         // A rectangle is the sum of a rising step and a later falling
@@ -792,7 +816,7 @@ gaussian_windowed_lowpass_1(double ff_cutoff, double ff_sd, double ff) {
         gaussian_edge(ff_sd, -ff - ff_cutoff);
 }
 
-// Fill a sequence with a frequency-ddomain lowpass filter as above.
+// Fill a sequence with a frequency-domain lowpass filter as above.
 // The returned filter covers the full frequency range from 0 to fs
 // (with negative frequencies at the end, the usual convention for FFT
 // spectra).
@@ -804,7 +828,7 @@ gaussian_windowed_lowpass_1(double ff_cutoff, double ff_sd, double ff) {
 // real value_type.
 
 template <class I>
-inline void gaussian_windowed_lowpass(double ff_cutoff, double ff_sd,
+void gaussian_windowed_lowpass(double ff_cutoff, double ff_sd,
                                       I b, I e, bool center = false)
 {
     size_t len = e - b;
@@ -822,27 +846,43 @@ inline void gaussian_windowed_lowpass(double ff_cutoff, double ff_sd,
     }
 }
 
+// Per-band data that is never shared between octaves
+
+struct band_info {
+    int oct; // Octave number
+    int obno; // Band number within octave
+};
+
 // A set of octaves having identical parameters form a "zone",
 // and their shared parameters are stored in a "struct zone".
 
 template <class T>
 struct zone: public refcounted {
-    zone(): n_bands(0) { }
+    zone() { }
     ~zone() { }
-    // Zone number, 0..3
-    unsigned int zno;
-    // Total number of bands, including DC band if lowest octave
-    unsigned int n_bands;
-    unsigned int max_step_log2;
-    // Band parameters by increasing frequency; DC band is index 0 if
-    // present
+    // Zone number, typically 0..3 when the number of bands per
+    // octave is an integer, or equal to the octave number when not.
+    int zno;
+    int max_step_log2;
+    // Band parameters by decreasing frequency; DC band is the last
+    // element if present
     std::vector<ref<band_params<T>>> bandparams;
     std::vector<ref<band_params<T>>> mock_bandparams;
+    struct {
+        // The width of the widest filter in the time domain, in
+        // octave subsamples.
+        int oct_support;
+
+        // The amount of FFT padding needed, including alignment
+        int fat_size;
+    } dir[2];
 };
 
 template <class T>
 struct octave {
     zone<T> *z;
+    unsigned int n_bands; // Number of bands in this octave
+    unsigned int n_bands_above; // Total number of bands in higher octaves
 };
 
 // Helper function for pushing parameters onto the vectors in struct zone
@@ -852,79 +892,396 @@ void push(std::vector<ref<band_params<T>>> &v, band_params<T> *p) {
     v.push_back(ref<band_params<T>>(p));
 }
 
-// Phase conventions: coef_phase::absolute means the phase of a
+// Phase conventions: coef_phase::global means the phase of a
 // coefficient at time tc is relative to e^(i tau f t), and
-// coef_phase::local means it is relative to
-// e^(i tau f (t - tc))
+// coef_phase::local means it is relative to e^(i tau f (t - tc)).
 
 enum class coef_phase { global, local };
+
+// Helper macro for defining "operator <" on objects
+
+#define GABORATOR_COMPARE_LESS(member) do { \
+        if (member < b.member) \
+            return true; \
+        if (b.member < member) \
+            return false; \
+        } while(0)
+
+// A frequency scale, such as a logarithmic or linear scale.
+
+struct fq_scale: public refcounted {
+    virtual ~fq_scale() { }
+
+    virtual fq_scale *clone() const = 0;
+
+    // Provide an operator< so that we can create a set or map of
+    // frequency scales, including ones of different subclasses.
+    bool operator<(const fq_scale &b) const {
+        const std::type_info &ta(typeid(*this));
+        const std::type_info &tb(typeid(b));
+        if (ta.before(tb))
+            return true;
+        if (tb.before(ta))
+            return false;
+        return less_than(b);
+    }
+
+    // Also provide an operator==.
+    bool operator==(const fq_scale &b) const {
+        return !((*this < b) || (b < *this));
+    }
+
+    // Compare two frequency scales of the same derived type.
+    virtual bool less_than(const fq_scale &b) const = 0;
+
+    // Return the spacing in frequency between adjacent bands in the
+    // vicinity of frequency ff.  This should be f(ff_bandpass_band(ff))
+    // where f() is the derivative of bandpass_band_ff(), though in the
+    // case of log_fq_scale_v1, it is slightly different in the interest
+    // of bug-for-bug compatibilty.
+    virtual double band_spacing_at(double ff) const = 0;
+
+    // Return true iff the scale features repeating octaves
+    // that can share coefficients.
+    virtual bool octaves_repeat() const { return false; }
+
+    // Return true iff the scale reaches a frequency of zero
+    // (like linear scales do and log scales don't).
+    virtual bool reaches_dc() const = 0;
+
+    // If the scale has pathological parameters that may cause the
+    // reconstruction filters to be less smooth than usual and require
+    // a larger-than-usual equalization support multiplier, return it
+    // here.
+    virtual double eq_support_multiplier() const { return 1.0; }
+
+    // Get the center frequency of bandpass band "gbno", which
+    // need not be a valid bandpass band number; out-of-range
+    // arguments will return extrapolated frequencies.
+    virtual double bandpass_band_ff(double gbno) const = 0;
+
+    // Get the band number of the bandpass band corresponding
+    // to the fractional frequency "ff", as a floating point
+    // number.  This is the inverse of bandpass_band_ff().
+    virtual double ff_bandpass_band(double ff) const = 0;
+
+    // For scales that have a user-specified reference frequency,
+    // return the band number of the band having that frequency.
+    // For other scales, return the band number of some fixed
+    // band appropriate to use as a reference point, for example
+    // a band at 0 Hz.
+    virtual int band_ref() const { abort(); }
+
+    virtual int n_bandpass_bands() const = 0;
+    virtual bool has_lowpass_band() const = 0;
+    virtual bool multirate() const = 0;
+};
+
+// Logarithmic frequency scale
+
+struct log_fq_scale: public fq_scale {
+    log_fq_scale(double bands_per_octave_, double ff_min_, double ff_ref_ = 0.5):
+        bands_per_octave(bands_per_octave_),
+        ff_min(ff_min_),
+        ff_ref(ff_ref_)
+    {
+        // Sanity check
+        assert(ff_min < 0.5);
+
+        // The tuning adjustment, as a log2ff.  This is a number
+        // between 0 and band_spacing_log2, indicating how much
+        // each band should be tuned down compared to the untuned
+        // case where one band falls on the Nyquist frequency
+        // exactly.
+        double tune_down_log2ff =
+            sane_fmod(-1 - log2(ff_ref), band_spacing_log2());
+
+        // The frequency of the highest-frequency band, as a log2ff.
+        double top_band_log2ff = -1 - tune_down_log2ff;
+
+        // Calculate the total number of bandpass bands needed so that
+        // the lowest one has a frequency <= params.ff_min.
+        n_bandpass_bands_total =
+            (unsigned int)ceil((top_band_log2ff - log2(ff_min)) /
+                               band_spacing_log2()) + 1;
+
+        ffref_gbno = (int) rint((top_band_log2ff - log2(ff_ref)) /
+                                band_spacing_log2());
+
+        // Establish affine transforms for converting between
+        // log-frequencies (log2(ff)) and bandpass band numbers.
+        // Derivation:
+        //ff = exp2(tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2)
+        //log2(ff) = tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2
+        //tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2 = log2(ff)
+        //-(gbno + 1) * band_spacing_log2 = log2(ff) - tuning_log2ff + 1
+        //-(gbno + 1) * band_spacing_log2 = log2(ff) - tuning_log2ff + 1
+        //-(gbno + 1) = (log2(ff) - tuning_log2ff + 1) / band_spacing_log2
+        //-gbno - 1 = (log2(ff) - tuning_log2ff + 1) / band_spacing_log2
+        //-gbno = ((log2(ff) - tuning_log2ff + 1) / band_spacing_log2) + 1
+        //gbno = -(((log2(ff) - tuning_log2ff + 1) / band_spacing_log2) + 1)
+        //gbno = a log2(ff) + b,
+        //       where a = -1 / band_spacing_log2 = -params.bands_per_octave
+        //       and b = -a * tuning_log2ff + a - 1
+        double a = -bands_per_octave;
+        double b = a * tune_down_log2ff + a;
+
+        // Set members
+        log2ff_bandpass_band = affine_transform(a, b);
+        bandpass_band_log2ff = log2ff_bandpass_band.inverse();
+    }
+    log_fq_scale *clone() const {
+        return new log_fq_scale(*this);
+    }
+    bool less_than(const fq_scale &b_base) const {
+        const log_fq_scale &b(dynamic_cast<const log_fq_scale &>(b_base));
+        GABORATOR_COMPARE_LESS(bands_per_octave);
+        GABORATOR_COMPARE_LESS(ff_min);
+        GABORATOR_COMPARE_LESS(ff_ref);
+        return false;
+    }
+    double band_spacing_at(double ff) const {
+        return ff * log(2) / bands_per_octave;
+    }
+    bool octaves_repeat() const {
+        return integerp(bands_per_octave) &&
+            bands_per_octave >= 6;
+    }
+    bool reaches_dc() const { return false; }
+    double bandpass_band_ff(double gbno) const {
+        return exp2(bandpass_band_log2ff(gbno));
+    }
+    double ff_bandpass_band(double ff) const {
+        return log2ff_bandpass_band(log2(ff));
+    }
+    double eq_support_multiplier() const {
+        if (bands_per_octave <= 4)
+            return 2.5;
+        // Use the default, which will be greater than 1.0
+        return 1.0;
+    }
+protected:
+    // The frequency decreases by a factor of band_spacing from
+    // one bandpass band to the next.
+    double band_spacing_log2() const {
+        return 1.0 / bands_per_octave;
+    }
+    double band_spacing() const {
+        return exp2(band_spacing_log2());
+    }
+public:
+    int band_ref() const {
+        return ffref_gbno;
+    }
+    int n_bandpass_bands() const {
+        return n_bandpass_bands_total;
+    }
+    bool has_lowpass_band() const {
+        return true;
+    }
+    bool multirate() const {
+        return true;
+    }
+    double bands_per_octave;
+    double ff_min;
+    double ff_ref;
+
+    // Derived
+    affine_transform log2ff_bandpass_band;
+    affine_transform bandpass_band_log2ff;
+    int n_bandpass_bands_total;
+    int ffref_gbno;
+};
+
+// Logarithmic frequency scale bug-for-bug compatible with
+// Gaborator version 1
+
+struct log_fq_scale_v1: public log_fq_scale {
+    log_fq_scale_v1(double bands_per_octave_, double ff_min_, double ff_ref_):
+        log_fq_scale(bands_per_octave_, ff_min_, ff_ref_) {
+    }
+    double band_spacing_at(double ff) const {
+        return ff * (band_spacing() - 1);
+    }
+};
+
+// Linear frequency scale
+
+struct lin_fq_scale: public fq_scale {
+    lin_fq_scale(double size_):
+        size(size_)
+    {
+    }
+    lin_fq_scale *clone() const {
+        return new lin_fq_scale(*this);
+    }
+    bool less_than(const fq_scale &b_base) const {
+        const lin_fq_scale &b(dynamic_cast<const lin_fq_scale &>(b_base));
+        GABORATOR_COMPARE_LESS(size);
+        return false;
+    }
+    double band_spacing_at(double) const {
+        // Does not depend on ff argument
+        return 1.0 / size;
+    }
+    bool reaches_dc() const { return true; }
+    double bandpass_band_ff(double gbno) const {
+        return (n_bandpass_bands() - 1 - gbno) / size;
+    }
+    double ff_bandpass_band(double ff) const {
+        return n_bandpass_bands() - 1 - (ff * size);
+    }
+    int band_ref() const {
+        // Use the bandpass band at DC as the reference band
+        return n_bandpass_bands() - 1;
+    }
+    int n_bandpass_bands() const {
+        // Includes Nyquist band in case of even integer size only
+        return floor(size * 0.5 + 1.0);
+    }
+    bool has_lowpass_band() const {
+        return false;
+    }
+    bool multirate() const {
+        return false;
+    }
+
+    double size;
+};
+
+// Mel frequency scale
+
+// Unlike the other scales, this is not sample rate agnostic, as the
+// mel scale is inherently defined in terms of absolute frequencies
+// (Hz).  Therefore, we need to pass in the sample rate.
+
+// XXX This could really use a band numbering that increases with
+// frequency.
+
+struct mel_fq_scale: public fq_scale {
+    mel_fq_scale(double bands_per_mel_, double fs_):
+        bands_per_mel(bands_per_mel_),
+        fs(fs_)
+    {
+        // We center one band (the last, given the reversed numbering) on
+        // ff=0 to keep converting between bands and mels simple.  The first
+        // band will then be at ff=0.5 or slightly below.
+        n_bands = floor(hz_mel(fs_ * 0.5) * bands_per_mel) + 1;
+    }
+
+    mel_fq_scale *clone() const {
+        return new mel_fq_scale(*this);
+    }
+
+    // Convert mels to bands
+    double mel_bandpass_band(double mel) const {
+        return (n_bands - 1) - mel * bands_per_mel;
+    }
+
+    // Convert bands to mels
+    double bandpass_band_mel(double band) const {
+        return ((n_bands - 1) - band) / bands_per_mel;
+    }
+
+    double bandpass_band_ff(double band) const {
+        double mel = bandpass_band_mel(band);
+        double f = mel_hz(mel);
+        return f / fs;
+    }
+
+    double ff_bandpass_band(double ff) const {
+        double mel = hz_mel(ff * fs);
+        return mel_bandpass_band(mel);
+    }
+
+    double band_spacing_at(double ff) const {
+        return 7 * log(10) *
+            pow(10, log10(ff * fs / 700 + 1) + 2) /
+            (2595 * bands_per_mel * fs);
+    }
+
+    bool less_than(const fq_scale &b_base) const {
+        const mel_fq_scale &b(dynamic_cast<const mel_fq_scale &>(b_base));
+        GABORATOR_COMPARE_LESS(bands_per_mel);
+        GABORATOR_COMPARE_LESS(fs);
+        return false;
+    }
+    bool reaches_dc() const { return true; }
+
+    int band_ref() const {
+        // Use the bandpass band at DC as the reference band
+        return n_bands - 1;
+    }
+
+    int n_bandpass_bands() const {
+        return n_bands;
+    }
+
+    bool has_lowpass_band() const {
+        return false;
+    }
+    bool multirate() const {
+        return true;
+    }
+
+    double bands_per_mel;
+    double fs;
+    int n_bands;
+};
 
 // A set of spectrum analysis parameters
 
 struct parameters {
-    parameters(unsigned int bands_per_octave_,
-               double ff_min_,
-               double ff_ref_ = 1.0,
-               double overlap_ = 0.7,
-               double max_error_ = 1e-5):
-        bands_per_octave(bands_per_octave_),
-        ff_min(ff_min_),
-        ff_ref(ff_ref_),
+    // Version 2
+    parameters(const fq_scale &scale_,
+               double overlap_ = overlap_default,
+               double max_error_ = max_error_default):
+        scale(scale_.clone()),
         overlap(overlap_),
         max_error(max_error_),
         coef_scale(1.0),
         synthesis(true),
-        multirate(true)
+        multirate(scale->multirate()),
+        eq_dir(eq_dir_default)
     {
-        init_v1();
-    }
-    // Pseudo-constructor with version 1 defaults
-    static parameters v1(unsigned int bands_per_octave_,
-                         double ff_min_,
-                         double ff_ref_ = 1.0,
-                         double overlap_ = 0.7,
-                         double max_error_ = 1e-5)
-    {
-        parameters p(bands_per_octave_, ff_min_, ff_ref_, overlap_, max_error_);
-        p.init_v1();
-        return p;
-    }
-    // Pseudo-constructor with version 2 defaults
-    static parameters v2(unsigned int bands_per_octave_,
-                         double ff_min_,
-                         double ff_ref_ = 1.0,
-                         double overlap_ = 0.7,
-                         double max_error_ = 1e-5)
-    {
-        parameters p(bands_per_octave_, ff_min_, ff_ref_, overlap_, max_error_);
-        p.init_v2();
-        return p;
-    }
-    void init_v1() {
-        phase = coef_phase::global;
-        bandwidth_version = 1;
-        lowpass_version = 1;
-    }
-    void init_v2() {
         phase = coef_phase::local;
-        bandwidth_version = 2;
         lowpass_version = 2;
     }
+
+    // Version 1 backwards compatibility
+    parameters(double bands_per_octave_,
+               double ff_min_,
+               double ff_ref_ = 1.0,
+               double overlap_ = overlap_default,
+               double max_error_ = max_error_default):
+        scale(new log_fq_scale_v1(bands_per_octave_, ff_min_, ff_ref_)),
+        overlap(overlap_),
+        max_error(max_error_),
+        coef_scale(1.0),
+        synthesis(true),
+        multirate(scale->multirate()),
+        eq_dir(eq_dir_default)
+    {
+        phase = coef_phase::global;
+        lowpass_version = 1;
+    }
+
+    // Default constructor
+    parameters() {
+    }
+
     // Provide an operator< so that we can create a set or map of parameters
     bool operator<(const parameters &b) const {
-#define GABORATOR_COMPARE_LESS(member) do { \
-        if (member < b.member) \
-            return true; \
-        if (member > b.member) \
-            return false; \
-        } while(0)
-        GABORATOR_COMPARE_LESS(bands_per_octave);
-        GABORATOR_COMPARE_LESS(ff_min);
-        GABORATOR_COMPARE_LESS(ff_ref);
+        // First compare the frequency scales; this is a special
+        // case because of indirection.
+        if (*scale.get() < *b.scale.get())
+            return true;
+        if (*b.scale.get() < *scale.get())
+            return false;
+        // Compare the rest of the fields in a regular fashion
         GABORATOR_COMPARE_LESS(overlap);
         GABORATOR_COMPARE_LESS(max_error);
         GABORATOR_COMPARE_LESS(phase);
-        GABORATOR_COMPARE_LESS(bandwidth_version);
         GABORATOR_COMPARE_LESS(lowpass_version);
         GABORATOR_COMPARE_LESS(coef_scale);
         GABORATOR_COMPARE_LESS(synthesis);
@@ -936,46 +1293,17 @@ struct parameters {
     bool operator==(const parameters &b) const {
         return !((*this < b) || (b < *this));
     }
-    // The frequency increases by a factor of band_spacing from
-    // one bandpass band to the next.
-    double band_spacing_log2() const {
-        return 1.0 / bands_per_octave;
-    }
-    double band_spacing() const {
-        return exp2(band_spacing_log2());
-    }
-    // The standard deviation of the Gaussian in units of the mean
-    double sd() const {
-        return overlap *
-            (bandwidth_version == 1 ?
-             band_spacing() - 1 :
-             log(2) / bands_per_octave);
-    }
 
-    // Defining Q as the frequency divided by the half-power bandwidth,
-    // we get
-    //
-    // norm_gaussian(sd, hbw) = sqrt(2)
-    //
-    // (%i1) e1: exp(-(hbw * hbw) / (2 * sd * sd)) = 1 / sqrt(2);
-    // (%i2) solve(e1, hbw);
-    // (%o2) [hbw = - sqrt(log(2)) sd, hbw = sqrt(log(2)) sd]
-    double q() const {
-        return 1.0 / (2 * sqrt(log(2)) * sd());
-    }
-
-    template<class T> friend class analyzer;
-    unsigned int bands_per_octave;
-    double ff_min;
-    double ff_ref;
+    template <class T> friend struct analyzer;
+    ref<fq_scale> scale;
     double overlap;
     double max_error;
     coef_phase phase;
-    int bandwidth_version;
     int lowpass_version;
     double coef_scale;
     bool synthesis; // Synthesis is supported
     bool multirate;
+    int eq_dir;
 };
 
 // Like std::fill, but returns the end iterator
@@ -1009,15 +1337,15 @@ struct zeropad_source {
         int64_t overlap_end = std::min(i1, src_i1);
         if (overlap_end <= overlap_begin) {
             // No overlap
-            output = gaborator::fill(output, output + (i1 - i0), (T)0);
+            output = gaborator::fill(output, output + (i1 - i0), (T) 0);
         } else {
             // Some overlap
             if (overlap_begin != i0) {
-                output = gaborator::fill(output, output + (overlap_begin - i0), (T)0);
+                output = gaborator::fill(output, output + (overlap_begin - i0), (T) 0);
             }
             output = source(overlap_begin, overlap_end, output);
             if (overlap_end != i1) {
-                output = gaborator::fill(output, output + (i1 - overlap_end), (T)0);
+                output = gaborator::fill(output, output + (i1 - overlap_end), (T) 0);
             }
         }
         return output;
@@ -1059,8 +1387,10 @@ void copy_overlapping_zerofill(T *dst, size_t dstlen, const T *src,
 // which may correspond to a negative frequency, or even an alias
 // outside the range (0..fftsize-1).
 
-template<class T>
-complex<T> get_real_spectrum_coef(complex<T> *coefs, int i, unsigned int fftsize) {
+template <class T>
+complex<T> get_real_spectrum_coef(const complex<T> *coefs,
+                                  int i, unsigned int fftsize)
+{
     i &= fftsize - 1;
     // Note that this is >, not >=, becase fs/2 is considered nonnegative
     bool neg_fq = (i > (int)(fftsize >> 1));
@@ -1100,12 +1430,15 @@ struct buffers {
     ~buffers() {
         ::operator delete(data);
     }
+    buffers(const buffers &) = delete;
+    buffers &operator=(const buffers &) = delete;
+
     void def(size_t size) {
         size_t o = offset[n++];
         offset[n] = o + size;
     }
     // A single buffer of element type E
-    template<class E>
+    template <class E>
     struct buffer {
         typedef E *iterator;
         buffer(void *b_, void *e_):
@@ -1153,8 +1486,8 @@ void get_band_coef_bounds(const coefs<T, C> &msc, int oct, unsigned int obno,
         return;
     }
     // Convert from slices to coefficient samples
-    ci0_ret = coef_time(*sc.meta, slices.begin_index(), oct, obno);
-    ci1_ret = coef_time(*sc.meta, slices.end_index(), oct, obno);
+    ci0_ret = coef_time(*sc.ometa, slices.begin_index(), oct, obno);
+    ci1_ret = coef_time(*sc.ometa, slices.end_index(), oct, obno);
 }
 
 template <class T, class C>
@@ -1163,7 +1496,7 @@ void get_band_coef_bounds(const coefs<T, C> &msc, int gbno,
 {
     int oct;
     unsigned int obno; // Band number within octave
-    bool r = gaborator::bno_split(*msc.meta, gbno, oct, obno, true);
+    bool r = gaborator::bno_split(*msc.cmeta, gbno, oct, obno, true);
     assert(r);
     get_band_coef_bounds(msc, oct, obno, ci0_ret, ci1_ret);
 }
@@ -1188,297 +1521,545 @@ double eval_dual_kernel(parameters *params, band_params<T> *bp, double ff) {
     double gain = 1.0;
     if (params->lowpass_version == 2) {
         if (bp->dc) {
-            // Adjust the gain of the reconstruction lowpass
-            // filter to make the overall gain similar to to
-            // the bandpass region.
-            double adjusted_overlap = params->sd() /
-                (log(2) / params->bands_per_octave);
-            double avg_bandpass_gain = adjusted_overlap * sqrt(M_PI);
+            // Adjust the gain of the reconstruction lowpass filter to
+            // make the overall gain similar to the bandpass region.
+            // This does not give the right gain with bandwidth formula
+            // v1, but it's unlikely that anyone wants that with lowpass
+            // version v2.
+            double avg_bandpass_gain = params->overlap * sqrt(M_PI);
             gain = avg_bandpass_gain * 0.5;
         }
     }
     return eval_kernel(params, bp, ff) * gain;
 }
 
-template<class T>
-struct analyzer: public refcounted {
-    typedef complex<T> C;
-    struct plan;
+// A downsampling (decimation) / upsampling (interpolation)
+// filter for audio multirate processing.
 
-    analyzer(const parameters &params_):
-        params(params_),
-        max_step_log2(0),
-        fftsize_max(0),
-        sftsize_max(0)
+struct ds_filter {
+    ds_filter(double f0_, double max_error):
+        f0(f0_)
     {
-        // Sanity check
-        assert(params.ff_min < 0.5);
+        double f1 = 0.5;
+        assert(f0 < f1);
+        // The cutoff frequency is at the center of the transition band
+        ff = (f0 + f1) * 0.5;
+        double support = (f1 - f0) * 0.5;
+        ff_sd = gaussian_support_inv(support, max_error);
+        double time_sd = sd_f2t(ff_sd);
+        // Calculate the time-domain support of the downsampling
+        // lowpass filter for use in analyze_sliced().  Since the
+        // filter is designed at the lower sample rate,
+        // ds_time_support is in the unit of lower octave samples.
+        time_support = gaussian_support(time_sd, max_error * 0.4);
+    }
+    // Width of the downsampling filter passband in terms of the
+    // downsampled sample rate (between 0.25 and 0.5)
+    double f0;
+    double ff; // -6 dB transition frequency
+    double ff_sd; // Standard deviation in frequency domain
+    // Time-domain kernel support, each side, in terms of the lower
+    // sample rate.
+    double time_support;
+};
 
-        band_spacing_log2 = params.band_spacing_log2();
-        band_spacing = params.band_spacing();
+// Downsampling parameters.  These have some similarity to band
+// parameters, but only some.  For example, these may use a real
+// rather than complex FFT for the "short FFT".
 
-        // The tuning adjustment, as a log2ff.  This is a number between
-        // 0 and band_spacing_log2, corresponding to a frequency at
-        // or slightly above the sampling frequency where a band
-        // center would fall if they actually went that high.
-        // Tuning is done by increasing the center frequencies of
-        // all bands by this amount relative to the untuned case
-        // where one band would fall on fs exactly.
-        tuning_log2ff = sane_fmod(log2(params.ff_ref), band_spacing_log2);
+template <class T>
+struct ds_plan {
+    ds_plan(const ds_filter *filter, resource_pool<T> *rpool,
+            unsigned int fftsize, int d)
+    {
+        // Downsampling is always by a factor of two.
+        // dsplan.sftsize is the size of the FFT used to go back to
+        // the time domain after discarding the top half of the
+        // spectrum.
+        sftsize = fftsize >> 1;
+        dir[d].kernel.resize(sftsize);
 
-        // Calculate the total number of bands needed so that
-        // the lowest band has a frequency <= params.ff_min.
-        // end_log2ff = the log2ff of the band after the last (just past fs/2);
-        // the -1 below is the log of the /2 above
-        double end_log2ff = tuning_log2ff - 1;
-        n_bandpass_bands_total =
-            (unsigned int)ceil((end_log2ff - log2(params.ff_min)) /
-                               band_spacing_log2);
-        n_bands_total = n_bandpass_bands_total + 1;
+        // In the frequency domain, the downsampling filter is the
+        // convolution of a rectangle and a Gaussian.  A piecewise
+        // function composed from two half-gaussians joined by a
+        // horizontal y=1 segment is not quite smooth enough.  Put
+        // the passband in the middle.  The upsampling filter is
+        // identical except for amplitude scaling.
+        double scale = d ? 1.0 / sftsize : 1.0 / fftsize;
+        for (int i = 0; i < (int) sftsize; i++)
+            dir[d].kernel[i] =
+                scale *
+                gaussian_windowed_lowpass_1
+                    (filter->ff, filter->ff_sd,
+                     ((double) i / sftsize) - 0.5);
 
-        top_band_log2ff = end_log2ff - band_spacing_log2;
+        rsft = rpool->rft.get(sftsize);
+    }
+    typedef complex<T> C;
+    unsigned int sftsize;
+    struct {
+        std::vector<T> kernel; // Frequency-domain filter kernel
+    } dir[2];
+    rfft<C *> *rsft;
+};
 
-        ffref_gbno = (int)rint((top_band_log2ff - log2(params.ff_ref)) /
-                               band_spacing_log2);
+template <class T>
+struct plan {
+    typedef complex<T> C;
 
-        // Establish affine transforms for converting between
-        // log-frequencies (log2(ff)) and bandpass band numbers.
-        // Derivation:
-        //ff = exp2(tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2)
-        //log2(ff) = tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2
-        //tuning_log2ff - 1 - (gbno + 1) * band_spacing_log2 = log2(ff)
-        //-(gbno + 1) * band_spacing_log2 = log2(ff) - tuning_log2ff + 1
-        //-(gbno + 1) * band_spacing_log2 = log2(ff) - tuning_log2ff + 1
-        //-(gbno + 1) = (log2(ff) - tuning_log2ff + 1) / band_spacing_log2
-        //-gbno - 1 = (log2(ff) - tuning_log2ff + 1) / band_spacing_log2
-        //-gbno = ((log2(ff) - tuning_log2ff + 1) / band_spacing_log2) + 1
-        //gbno = -(((log2(ff) - tuning_log2ff + 1) / band_spacing_log2) + 1)
-        //gbno = a log2(ff) + b,
-        //       where a = -1 / band_spacing_log2 = -params.bands_per_octave
-        //       and b = -a * tuning_log2ff + a - 1
-        // The cast to double is necessary because we can't take the
-        // negative of an unsigned int.
-        double a = -(double)params.bands_per_octave;
-        double b = -a * tuning_log2ff + a - 1;
-        log2ff_bandpass_band = affine_transform(a, b);
-        bandpass_band_log2ff = log2ff_bandpass_band.inverse();
+    plan(resource_pool<T> *rpool, const ds_filter *ds, bool dir_,
+         unsigned int fftsize_):
+        dir(dir_),
+        fftsize(fftsize_),
+        sftsize_max(0),
+        dsplan(ds, rpool, fftsize, dir)
+    {
+        fftsize_log2 = whichp2(fftsize);
 
-        {
-            // Precalculate the parameters of the downsampling filter.
-            // These are the same for all plans, and need to be
-            // calculated before creating the plans; in particular, we
-            // need to know the support before we can create the
-            // plans, because in low-bpo cases, it can determine the
-            // minimum amount of fat needed.  The filter kernel is
-            // specific to the plan as it depends on the FFT size,
-            // and will be calculated later.
+        inv_fftsize_double = 1.0 / fftsize;
+        inv_fftsize_t = (T) inv_fftsize_double;
 
-            // When operating at a high Q, the we will need to use
-            // large FFTs in any case, and it makes sense to use a
-            // narrow transition band because we can get that
-            // essentially for free, and the passband will be
-            // correspondingly wider, which will allow processing more
-            // bands at the lower sample rate.  Conversely, at low
-            // Q, we should use a wide transition band so that the
-            // FFTs can be kept short.
+        rft = rpool->rft.get(fftsize);
+    }
 
-            // The filter is defined in terms of the lower
-            // (downsampled) sample rate.
+    int dir; // 0 = analysis, 1 = synthesis
 
-            // Make the transition band the same width as the width
-            // (two-sided support) of a band at ff=0.25, but don't let
-            // the low edge go below 0.25 to make sure we have a
-            // reasonable amount of passband left.
-            double f1 = 0.5;
-            double f0 =
-                std::max(f1 - 2 * gaussian_support(ff_sd(0.25), params.max_error),
-                         0.25);
-            std::cout << "f0 " << f0 << " f1 "<< f1 << "\n";
+    unsigned int fftsize_log2; // log2(fftsize)
+    unsigned int fftsize; // The size of the main FFT, a power of two.
 
-            assert(f0 < f1);
+    double inv_fftsize_double; // 1.0 / fftsize
+    T inv_fftsize_t; // 1.0f / fftsize (if using floats)
 
-            // The cutoff frequency is in the center of the transition band
-            double ff = (f0 + f1) * 0.5;
-            double support = (f1 - f0) * 0.5;
-            double ff_sd = gaussian_support_inv(support, params.max_error);
+    // The size of the largest band FFT, a power of two
+    unsigned int sftsize_max;
 
-            // Calculate and save the time-domain support of the
-            // downsampling lowpass filter for use in analyze_sliced().
-            double time_sd = sd_f2t(ff_sd);
+    // Per-plan downsampling parameters
+    ds_plan<T> dsplan;
 
-            // Set members
-            ds_passband = f0;
-            ds_ff = ff;
-            ds_ff_sd = ff_sd;
-            // Since the filter is designed at the lower sample rate,
-            // ds_time_support is in the unit of lower octave samples
-            ds_time_support = gaussian_support(time_sd, params.max_error * 0.5);
+    // Fourier transform object for transforming a full slice
+    rfft<C *> *rft;
+};
+
+// No-op function object, to be used for any unused callbacks of
+// analyze_sliced().
+
+struct nop {
+    template <class... T>
+    void operator()(T...) {
+    }
+};
+
+// Analyze a signal segment consisting of any number of samples.
+//
+// anl is the analyzer; this can be either a gaborator::analyzer
+//   to perform a full analysis creating spectrogram coefficients,
+//   or potentially a stripped-down analyzer for creating a multirate
+//   representation only.
+// buf is a set of buffers
+// oct is the octave; this is 0 except in recursive calls
+// real_signal points to the first sample
+// t0 is the sample time of the first sample
+// t1 is the sample time of the sample after the last sample
+// included_ds_support indicates how many samples at each end
+//   of real_signal correspond to the pre- and post-ringing of
+//   a previously applied decimation filter rather than the
+//   actual duration of the undecimated signal, to avoid
+//   needless cumulative expansion of the signal as it passes
+//   through multiple decimation steps.
+// spectrum_f is a function to call with the spectrum of each
+//   signal slice of each octave.
+
+template <class A, class T, class SPECTRUM_F, class DS_F>
+void
+analyze_sliced(const A &anl,
+               buffers<T> &bufs, int oct, const T *real_signal,
+               sample_index_t t0, sample_index_t t1,
+               double included_ds_support,
+               SPECTRUM_F spectrum_f,
+               DS_F ds_f)
+{
+    typedef complex<T> C;
+    assert(t1 >= t0);
+    int fat_size = anl.fat_size(oct);
+
+    int pno = choose_plan(anl.dir[0].plans, t1 - t0, fat_size);
+    auto &plan(anl.dir[0].plans[pno]);
+
+    int filet_size = (int) plan.fftsize - 2 * fat_size;
+
+    // The sample time of the first input sample in this slice.
+    // This will be preceded by fat and any alignment padding.
+    sample_index_t slice_t0_noalign = t0;
+
+    // Even though we don't align the FFTs to full filet-size
+    // slices in this code path, we still need to align them to
+    // coefficient samples so that we don't have to do expensive
+    // sub-sample time shifts.  Specifically, we need to align
+    // them to the largest coefficient time step of the octave.
+    // slice_t0 is the sample time of the first sample in the
+    // filet (not the FFT as a whole).
+    sample_index_t slice_t0 = t0 & ~(anl.align(oct) - 1);
+
+    // Find the number of slices we need to divide the signal into.
+    int64_t n_slices =
+        ((t1 - slice_t0) + (filet_size - 1)) / filet_size;
+
+    // The one-sided downsampling filter support rounded up to an
+    // integer, not trimmed by included_ds_support.
+    int ds_full_support = (int) ceil(anl.ds.time_support);
+
+    // The affected sample range in the downsampled signal, for
+    // the entire call (not just a single slice).
+    int ds_trimmed_support =
+        (int) ceil(anl.ds.time_support - included_ds_support);
+    sample_index_t dst0a = (t0 >> 1) - ds_trimmed_support;
+    sample_index_t dst1a = (t1 >> 1) + 1 + ds_trimmed_support;
+
+    // Buffer for the downsampled signal.  Since the size depends
+    // on the total amount of signal analyzed in this call (being
+    // about half of it), it can't be preallocated, but has to be
+    // dynamically allocated in each call.  The first element
+    // corresponds to sample time dst0a at the lower sample rate.
+    pod_vector<T> dsbuf(dst1a - dst0a);
+
+    // dsbuf will be added to, not assigned to, so we need to
+    // initialize it to zero.
+    std::fill(dsbuf.begin(), dsbuf.end(), (T) 0);
+
+    auto slice(bufs.template get<T>(5, plan.fftsize));
+    // Clear the fat on both ends (once)
+    std::fill(slice.data(), slice.data() + fat_size, (T) 0);
+    std::fill(slice.data() + slice.size() - fat_size,
+              slice.data() + slice.size(), (T) 0);
+
+    // For each slice.  Note that slice_i counts from 0, not from
+    // the slice index of the first slice.
+    for (int64_t slice_i = 0; slice_i < n_slices; slice_i++) {
+        if (slice_t0 >= t1)
+            break;
+        sample_index_t slice_t1 = std::min(slice_t0 + filet_size, t1);
+        // Copy into filet part of aligned buffer, possibly zero padding
+        // if the remaining signal is shorter than a full slice.
+        copy_overlapping_zerofill(slice.data() + fat_size,
+                                  filet_size,
+                                  real_signal,
+                                  t0 - slice_t0,
+                                  t1 - slice_t0);
+        // Analyze the slice
+        auto spectrum(bufs.template get<C>(1, plan.fftsize));
+        plan.rft->transform(slice.data(), spectrum.data());
+
+        // Optionally process the spectrum
+        // XXX reduce redundant args such as pno/plan
+        spectrum_f(oct, pno, plan, spectrum.data(), slice_t0 - fat_size, t0, t1);
+
+        // Downsample
+        if (oct + 1 < anl.get_n_octaves()) {
+            auto sdata(bufs.template get<C>(2, plan.dsplan.sftsize));
+            // This is using a larger buffer than we actually need
+            auto ddata(bufs.template get<C>(0, plan.dsplan.sftsize));
+            assert(ddata.size() >= plan.dsplan.sftsize);
+            // Extract the low-frequency part of "spectrum" into "sdata"
+            // and multiply it by the lowpass filter frequency response.
+            // This means both positive and negative low frequencies.
+            size_t half_size = plan.dsplan.sftsize >> 1;
+            assert(plan.fftsize - half_size == 3 * half_size);
+
+            // Find the affected sample range in the downsampled
+            // signal, for this slice only.  Analogous to the ii0,
+            // ii1 calculated earlier for affected coefficients.
+            // Note that we must use ds_full_support rather than
+            // ds_trimmed_support here, because included_ds_support
+            // does not apply to inter-slice boundaries.
+            int64_t ii0 = (slice_t0_noalign >> 1) - ds_full_support;
+            int64_t ii1 = (slice_t1 >> 1) + 1 + ds_full_support;
+
+            // The origin of the IFFT output array in the downsampled
+            // sample numbering
+            int64_t ddata_idx = shift_right_exact(slice_t0 - fat_size, 1);
+
+            // Make sure the range doesn't overflow the FFT output
+            set_max(ii0, ddata_idx);
+            set_min(ii1, ddata_idx + (int64_t) plan.dsplan.sftsize);
+            // Make sure the range doesn't overflow dsbuf
+            set_max(ii0, dst0a);
+            set_min(ii1, dst0a + (int64_t) dsbuf.size());
+
+            // Positive frequencies
+            elementwise_product(sdata.data(), spectrum.data(),
+                                plan.dsplan.dir[0].kernel.data() + half_size,
+                                half_size);
+            // Nyquist
+            sdata[half_size] = 0;
+            // Use the same buffer as the complex FFT, but as real
+            // rather than complex values.
+            T *real_ddata = reinterpret_cast<T *>(ddata.data());
+            plan.dsplan.rsft->itransform(sdata.data(), real_ddata);
+            // Accumulate the contribution of this slice to the
+            // downsampled data.
+            for (int64_t ii = ii0; ii < ii1; ii++)
+                dsbuf[ii - dst0a] += real_ddata[ii - ddata_idx];
         }
 
+        // Next slice
+        slice_t0 = slice_t1;
+        // There is no alignment padding in slices other than
+        // the first, so slice_t0_noalign is the same as slice_t0.
+        slice_t0_noalign = slice_t0;
+    }
+
+    if (oct + 1 < anl.get_n_octaves()) {
+        // Optionally save downsampled data
+        ds_f(oct + 1, dsbuf.data(), dst0a, dst1a);
+        // Recurse
+        analyze_sliced(anl, bufs, oct + 1, dsbuf.data(),
+                       dst0a, dst1a, anl.ds.time_support / 2,
+                       spectrum_f, ds_f);
+    }
+}
+
+
+// Choose a plan among "plans" for analyzing a signal block of
+// "size" samples in a zone requiring "fat_size" samples of padding
+// on each side.
+
+template <class PLAN>
+int choose_plan(const std::vector<PLAN> &plans, int64_t size,
+                unsigned int fat_size)
+{
+    unsigned int i = 0;
+    // Find the smallest possible plan, processing at least one
+    // sample per slice
+    while (i < plans.size() - 1 &&
+           plans[i].fftsize < (1 + 2 * fat_size))
+        i++;
+    // If that plan does not suffice to process the entire signal
+    // block, use a larger one, but not larger than needed given
+    // the size of the block, and within reason.
+    int n_big = 0;
+    while (i < plans.size() - 1 &&
+           n_big < GABORATOR_N_BIG_PLANS &&
+           plans[i].fftsize < (size + 2 * fat_size)) {
+        i++;
+        n_big++;
+    }
+    return i;
+}
+
+template <class T>
+struct analyzer: public refcounted {
+    typedef T sample_type;
+    typedef complex<T> C;
+
+    analyzer(const parameters &params_,
+             resource_pool<T> *rpool_ = 0):
+        params(params_),
+        rpool(rpool_ ? rpool_ : &my_rpool),
+        max_step_log2(0),
+        fftsize_max(0),
+        sftsize_max(0),
+        // Precalculate the parameters of the downsampling filter.
+        // These are the same for all plans, and need to be
+        // calculated before creating the plans; in particular, we
+        // need to know the support before we can create the
+        // plans, because in low-bpo cases, it can determine the
+        // minimum amount of fat needed.  The filter kernel is
+        // specific to the plan as it depends on the FFT size,
+        // and will be calculated later.
+
+        // When operating at a high Q, the we will need to use
+        // large FFTs in any case, and it makes sense to use a
+        // narrow transition band because we can get that
+        // essentially for free, and the passband will be
+        // correspondingly wider, which will allow processing more
+        // bands at the lower sample rate.  Conversely, at low
+        // Q, we should use a wide transition band so that the
+        // FFTs can be kept short.
+
+        // The filter is defined in terms of the lower
+        // (downsampled) sample rate.
+
+        // The goal is to use the steepest downsampling filter we
+        // can without forcing us to use a longer FFT than we
+        // would otherwise need, which means keeping its impulse
+        // response shorter than, or at most as long as, the
+        // longest impulse of any other filter.  That longest
+        // impulse response belongs to the lowest-frequency
+        // bandpass in the octave, but that in turn depends on the
+        // octave break point which depends on the downsampling
+        // filter steepness, so there is a circular dependency.
+        // Resolve this conservatively, by assuming the octave
+        // break happens close to the earliest possible point of
+        // ff=0.5 (in terms of the lower sample rate), which means
+        // the bandpass filter impulse response can be as short as
+        // that of a filter at ff=0.5.
+
+        // Make the transition band the same width as the width
+        // (two-sided support) of a band at ff=0.5, but don't let
+        // the low edge go below 0.25 to make sure we have a
+        // reasonable amount of passband left.
+        ds(std::max(0.5 - 2 * gaussian_support(ff_sd(0.5), params.max_error),
+                    0.25),
+           params.max_error)
+    {
+        n_bandpass_bands_total = params.scale->n_bandpass_bands();
+        n_bands_total = n_bandpass_bands_total + params.scale->has_lowpass_band();
+
         // Determine the octave structure, packing each band into the
-        // lowest octave possible.  For now, while bpo is restricted
-        // to integer values, this just means determining how many
-        // bands need to go in the top octave, and the remaining ones
-        // will be divided into groups of bpo bands (except possibly
-        // the last).
+        // lowest octave possible so that it can be processed at the
+        // lowest possible sample rate.
+        bands.resize(n_bands_total);
         int gbno;
+        int oct = 0;
+        octaves.resize(oct + 1);
+        int obno = 0;
         for (gbno = bandpass_bands_begin(); gbno < bandpass_bands_end(); gbno++) {
             double ff = bandpass_band_ff(gbno);
             double ffsd = ff_sd(ff);
             double ff_support = gaussian_support(ffsd, params.max_error * 0.5);
-            // If the bandpass support falls within the downsampling filter
-            // passband of the next octave, we can switch octaves.
-            if (params.multirate && ff + ff_support <= ds_passband / 2)
-                break;
+            // If multirate processing is enabled and the bandpass
+            // support falls within the downsampling filter passband
+            // of the next octave, we can switch octaves.
+            while (params.multirate &&
+                   ff + ff_support <= ldexp(ds.f0, -(oct + 1)))
+            {
+                oct++;
+                octaves.resize(oct + 1);
+                octaves[oct].n_bands_above = gbno;
+                obno = 0;
+            }
+            // Add the band to the current octave
+            bands[gbno].oct = oct;
+            bands[gbno].obno = obno;
+            octaves[oct].n_bands++;
+            obno++;
         }
-        n_bands_top_octave = gbno;
 
-        // Figure out the number of octaves, keeping in mind that
-        // the top octave is of variable size, and DC band is added
-        // to the bottom octave even if that makes it larger than
-        // the others.
-        n_octaves = 1 // The top octave
-            + (n_bandpass_bands_total - n_bands_top_octave +
-             (params.bands_per_octave - 1)) / params.bands_per_octave;
+        if (params.scale->has_lowpass_band()) {
+            // Put the lowpass band in the same octave as the last
+            // bandpass band
+            assert(gbno == band_lowpass());
+            bands[gbno].oct = oct;
+            bands[gbno].obno = obno;
+            octaves[oct].n_bands++;
+        }
 
-        // Calculate the kernel support needed for the lowest-frequency
-        // bandpass band to use as a basis for an initial estimate of
-        // the FFT size needed.  This duplicates some code at the
-        // beginning of make_band().
-        assert(n_bands_top_octave >= 1);
-        int low_bp_band = n_bands_top_octave - 1;
-        double low_bp_band_time_sd = time_sd(band_ff(low_bp_band));
+        n_octaves = oct + 1;
+        assert(n_octaves >= 1);
 
-        double low_bp_band_time_analysis_support =
-            gaussian_support(low_bp_band_time_sd, params.max_error);
-        double low_bp_band_time_synthesis_support =
-            low_bp_band_time_analysis_support * synthesis_support_multiplier();
+        // Intial values, will be updated in make_zones().
+        for (int d = 0; d < 2; d++) {
+            dir[d].max_support = 0;
+            dir[d].fat_min = INT_MAX;
+            dir[d].fat_max = 0;
+        }
 
         make_zones();
 
         // Make analysis plans
-        // Since ds_time_support is in the unit of lower octave samples,
-        // we need to multiply it by two to get upper octave samples.
-        unsigned int max_support =
-            std::max(ceil(low_bp_band_time_analysis_support),
-                     ds_time_support * 2);
-        unsigned int size = next_power_of_two(max_support * 2);
-        ref<plan> p;
-        for (;;) {
-            p = new plan(this, false, size, max_support);
-            if (p->ok)
-                break;
+
+        unsigned int size_min = next_power_of_two(dir[0].fat_min * 2 + 1);
+        // Deal with PFFFT's minimum FFT size.  Since dsplan.sftsize
+        // will be half of size, we need to make size at least twice
+        // the minimum.
+        set_max(size_min, (unsigned int) GABORATOR_MIN_FFT_SIZE * 2);
+
+        unsigned int size_max = next_power_of_two(dir[0].fat_max * 2 + 1);
+        set_max(size_max, (unsigned int) GABORATOR_MIN_FFT_SIZE * 2);
+
+        // Create the smmallest possible plan
+        dir[0].plans.emplace_back(rpool, &ds, false, size_min);
+        // Create larger plans
+        size_max <<= GABORATOR_N_BIG_PLANS;
+        for (unsigned int size = size_min; size < size_max;) {
             size *= 2;
+            dir[0].plans.emplace_back(rpool, &ds, false, size);
         }
-        anl_plans.push_back(p); // Smallest possible plan
-        p = new plan(this, false, size * 2, max_support);
-        assert(p->ok);
-        anl_plans.push_back(p); // Next larger plan
 
         if (params.synthesis) {
             // Make synthesis plan (only one for now)
-            max_support = std::max(ceil(low_bp_band_time_synthesis_support),
-                                   ds_time_support * 2);
-            // Room for at at least the two fats + as much filet
-            size = next_power_of_two(max_support * 2) * 2;
-            p = new plan(this, true, size, max_support);
-            assert(p->ok);
-            syn_plans.push_back(p);
+            // Make room for at least the two fats + as much filet
+            unsigned int size = next_power_of_two(dir[1].fat_max * 2) * 2;
+            dir[1].plans.emplace_back(rpool, &ds, true, size);
         }
 
-        for (int i = 0; i < (int)anl_plans.size(); i++)
+        for (int i = 0; i < (int) dir[0].plans.size(); i++)
             make_band_plans(i, false);
-        for (int i = 0; i < (int)syn_plans.size(); i++)
+        for (int i = 0; i < (int) dir[1].plans.size(); i++)
             make_band_plans(i, true);
 
-        // Find the largest fftsize and sftsize of any plan
-        for (size_t i = 0; i < anl_plans.size(); i++) {
-            fftsize_max = std::max(fftsize_max, anl_plans[i]->fftsize);
-            sftsize_max = std::max(sftsize_max, anl_plans[i]->sftsize_max);
-        }
-        for (size_t i = 0; i < syn_plans.size(); i++) {
-            fftsize_max = std::max(fftsize_max, syn_plans[i]->fftsize);
-            sftsize_max = std::max(sftsize_max, syn_plans[i]->sftsize_max);
+        for (int d = 0; d < 2; d++) {
+            // Find the largest fftsize and sftsize of any plan
+            for (size_t i = 0; i < dir[d].plans.size(); i++) {
+                set_max(fftsize_max, dir[d].plans[i].fftsize);
+                set_max(sftsize_max, dir[d].plans[i].sftsize_max);
+            }
         }
 
-        // Lay out the coefficient structures according to the
-        // synthesis plan if we have one, or the largest analysis
-        // plan if not.
-        std::vector<ref<plan>> *cmeta_source =
-            params.synthesis ? &syn_plans : &anl_plans;
-        ref<plan> &largest_plan(((*cmeta_source)[cmeta_source->size() - 1]));
-        cmeta_any = make_meta(filet_part(largest_plan->fftsize));
+        cmeta_any = make_meta();
     }
 
     void make_zones() {
-        // Band number starting at 0 close to fs/2 and increasing
-        // with decreasing frequency
-        int tbno = 0;
-        int oct = 0;
         int zno = 0;
         // Loop over the octaves, from high to low frequencies,
         // creating new zones where needed
-        for (;;) {
-            int max_bands_this_octave = (zno == 0) ?
-                n_bands_top_octave : params.bands_per_octave;
-            int bands_remaining = n_bandpass_bands_total - tbno;
-            int bands_this_octave = std::min(max_bands_this_octave, bands_remaining);
-            int bands_below = bands_remaining - bands_this_octave;
-            bool dc_zone = (bands_below == 0);
-            bool dc_adjacent_zone = (bands_below < (int)params.bands_per_octave);
-            if (zno < 2 || dc_zone || dc_adjacent_zone ||
-                params.bands_per_octave < 6)
+        for (int oct = 0; oct < n_octaves; oct++) {
+            // First band in this octave
+            int tbno = octaves[oct].n_bands_above;
+            int bp_bands_remaining = n_bandpass_bands_total - tbno;
+            // True if this octave contains the lowpass band
+            bool dc_oct = params.scale->has_lowpass_band() &&
+                (oct == n_octaves - 1);
+            int bp_bands_this_octave = octaves[oct].n_bands - dc_oct;
+            int bp_bands_below = bp_bands_remaining - bp_bands_this_octave;
+            if (oct < 2 || oct >= n_octaves - 2 ||
+                ! params.scale->octaves_repeat())
             {
-                make_zone(oct, zno, tbno, tbno + bands_this_octave,
-                          dc_zone, bands_below);
+                make_zone(oct, zno, tbno, tbno + bp_bands_this_octave,
+                          dc_oct, bp_bands_below);
                 zno++;
             }
-            octaves.push_back(octave<T>());
-            octaves.back().z = zones[zno - 1].get();
-            oct++;
-            tbno += bands_this_octave;
-            if (dc_zone)
-                break;
+            octaves[oct].z = zones[zno - 1].get();
         }
-        assert(octaves.size() == n_octaves);
+        assert((int) octaves.size() == n_octaves);
     }
 
     // Create a zone consisting of the bandpass bands band0
     // (inclusive) to band1 (exclusive), using the usual gbno
     // numbering going from high to low frequencies, and
-    // possible a lowpass band band1.
+    // possibly a lowpass band band1.
 
-    void make_zone(int oct, unsigned int zno,
-                   int band0, int band1,
-                   bool dc_zone, int bands_below)
+    void make_zone(int oct, int zno, int band0, int band1,
+                   bool dc_zone, int bandpass_bands_below)
     {
-        assert(zones.size() == zno);
+        assert((int) zones.size() == zno);
         zone<T> *z = new zone<T>();
         z->zno = zno;
         zones.push_back(ref<zone<T>>(z));
 
         pod_vector<T> power;
 
-        // Create the real (non-mock) bands, from low to high
+        // Create the real (non-mock) bands, from high to low
         // frequency.
+        // The actual (non-mock) bandpass bands of this zone
+        for (int i = band0; i < band1; i++)
+            push(z->bandparams, make_band(oct, i, false, false));
         if (dc_zone)
             // This zone has a lowpass band
             push(z->bandparams, make_band(oct, band1, true, false));
-        // The actual (non-mock) bandpass bands of this zone
-        for (int i = band1 - 1; i >= band0; i--)
-            push(z->bandparams, make_band(oct, i, false, false));
 
-        if (! dc_zone) {
-            // There are other zones below this; add mock bands
-            // to simulate them for purposes of calculating the dual.
+        if (! dc_zone && z->bandparams.size() >= 1) {
+            // There are other zones below this one, and this one
+            // contains at least one band.  Add mock bands to simulate
+            // the zones below for purposes of calculating the dual.
 
             // Identify the lowest frequency of interest in the zone
-            assert(z->bandparams.size() >= 1);
-            band_params<T> *low_band = z->bandparams[0].get();
+            band_params<T> *low_band =
+                z->bandparams[z->bandparams.size() - 1].get();
             double zone_bottom_ff = low_band->ff - low_band->ff_support;
 
             int i = band1;
-            for (; i < band1 + bands_below; i++) {
+            for (; i < band1 + bandpass_bands_below; i++) {
                 band_params<T> *mock_band = make_band(oct, i, false, true);
                 push(z->mock_bandparams, mock_band);
                 // There's no point in creating further mock bands
@@ -1494,34 +2075,83 @@ struct analyzer: public refcounted {
             }
             // Create a mock lowpass band.  This may correspond to the
             // actual lowpass band, or if the loop above exited early,
-            // it may merely be be a placeholder that serves no real
-            // purpose other than making the power vector look better.
-            push(z->mock_bandparams, make_band(oct, i, true, true));
+            // it may merely be be a placeholder to keep the power
+            // from falling to (near) zero.  This not only makes the
+            // power vector look better in plots, but also ensures
+            // that when kernel sizes are rounded up to powers of two,
+            // the extended tails don't blow up as a result of
+            // dividing (almost) zero by (almost) zero.  This
+            // placeholder lowpass band is needed even if the scale
+            // has no actual lowpass band, in particular for mel
+            // scales.
+            if (i < (int) n_bands_total)
+                push(z->mock_bandparams, make_band(oct, i, true, true));
         }
 
         // If there are other zones above this, add mock bands
         // to simulate them for purposes of calculating the dual,
         // but only up to the Nyquist frequency of the current
         // octave.
-        int nyquist_band = oct * (int)params.bands_per_octave;
-        for (int i = band0 - 1; i >= nyquist_band; i--)
-            push(z->mock_bandparams, make_band(oct, i, false, true));
-
-        z->n_bands = (unsigned int)z->bandparams.size();
+        if (zno > 0) {
+            for (int i = band0 - 1; ; i--) {
+                band_params<T> *mock_band = make_band(oct, i, false, true);
+                if (mock_band->ff > 0.5) {
+                    delete mock_band;
+                    break;
+                }
+                push(z->mock_bandparams, mock_band);
+            }
+        }
 
         // Find the largest coefficient step in the zone, as this will
         // determine the necessary alignment of signal slices in time,
-        // but make it at least two (corresponding max_step_log2 = 1)
+        // but make it at least two (corresponding to max_step_log2 = 1)
         // because the downsampling code requires alignement to even
         // indices.
-        unsigned int m = 1;
+        int m = 1;
         for (unsigned int obno = 0; obno < z->bandparams.size(); obno++) {
-            m = std::max(m, z->bandparams[obno]->step_log2);
+            set_max(m, z->bandparams[obno]->step_log2);
         }
         z->max_step_log2 = m;
 
-        max_step_log2 = std::max(max_step_log2, m);
-    }
+        // Update the analyzer max_step_log2 member
+        set_max(max_step_log2, m);
+
+        // For each direction, find the largest time-domain
+        // support of any band in terms of its octave sample rate
+        // and store it for sizing FFTs.  Also find the largest
+        // support in terms of the full sample rate and store it
+        // in the analyzer object for the purpose of the public
+        // analysis_support() / synthesis_support() method.
+        for (int d = 0; d < 2; d++) {
+            // Take the support of the downsampling filter into
+            // account.  Since ds_time_support is in the unit of lower
+            // octave samples, we need to multiply it by two to get
+            // upper octave samples.
+            z->dir[d].oct_support = analyzer::ds.time_support * 2.0;
+            for (int gbno = band0; gbno < band1; gbno++) {
+                double s = dir_support(gbno, d);
+                set_max(z->dir[d].oct_support,
+                        (int) ceil(ldexp(s, -bands[gbno].oct)));
+                set_max(analyzer::dir[d].max_support, s);
+            }
+
+            // It may be possible to reduce the size of the fat from 1/4
+            // of the fftsize, but we need to keep things aligned with the
+            // coefficients, and it needs to be even for downsampling.
+            int align = 1 << std::max(z->max_step_log2, 2);
+            int fat_size =
+                (z->dir[d].oct_support + (align - 1)) & ~(align - 1);
+            z->dir[d].fat_size = fat_size;
+
+            // Update minimum/maximum fat size if valid, i.e., if
+            // the zone contains at least one band.
+            if (band0 != band1) {
+                set_min(analyzer::dir[d].fat_min, fat_size);
+                set_max(analyzer::dir[d].fat_max, fat_size);
+            }
+        }
+    } // make_zone
 
     // Calculate band parameters for a single band.
     //
@@ -1540,16 +2170,16 @@ struct analyzer: public refcounted {
 
         // For bandpass bands, the center frequency, or for the
         // lowpass band, the lowpass cutoff frequency, as a
-        // fractional frequency, in terms of the octave's sample
-        // rate.
-        double ff = ldexp(bandpass_band_ff(gbno), oct);
+        // fractional frequency, in terms of the full signal
+        // sample rate.
+        double ff_global = bandpass_band_ff(gbno);
 
-        // Standard deviation of the bandpass Gaussian, as a
-        // fractional frequency
-        double ffsd = ff_sd(ff);
-        double time_sd = sd_f2t(ffsd);
-        double time_support =
-            gaussian_support(time_sd, params.max_error);
+        // Ditto in terms of the octave's sample rate.
+        double ff = ldexp(ff_global, oct);
+
+        // Standard deviation of the bandpass Gaussian in units of
+        // the octave's sample rate.
+        double ffsd = ldexp(ff_sd(ff_global), oct);
 
         // The support of the Gaussian, i.e., the smallest standard
         // deviation at which it can be truncated on each side
@@ -1571,21 +2201,25 @@ struct analyzer: public refcounted {
             band_2support *= 2;
             exp++;
         }
-        bp->step_log2 = exp;
-        bp->step = 1U << bp->step_log2;
-
         bp->dc = dc;
         bp->ff = ff;
-        bp->ff_support = band_support;
-        bp->time_support = time_support;
         bp->ffsd = ffsd;
+        bp->step_log2 = exp;
+        bp->ff_support = band_support;
+
+        // Calculate time domain support in octave subsamples
+        for (int d = 0; d < 2; d++)
+            bp->dir[d].time_support =
+                ldexp(dir_support(gbno, d), -oct);
 
         return bp;
     }
 
     // Given a fractional frequency, return the standard deviation
-    // of the frequency-domain window as a fractional frequency
-    double ff_sd(double ff) const { return params.sd() * ff; }
+    // of the frequency-domain window as a fractional frequency.
+    double ff_sd(double ff) const {
+        return params.overlap * params.scale->band_spacing_at(ff);
+    }
 
     // Given a fractional frequency, return the standard deviation
     // of the time-domain window in samples.
@@ -1596,71 +2230,76 @@ struct analyzer: public refcounted {
     // and python test program gaussian-overlap.py
     // => (tau * t_sd) * ff_sd = 1.0
     // => t_sd = 1.0 / (tau * f_sd)
-    double time_sd(double ff) const { return 1.0 / (tau * ff_sd(ff)); }
+    double time_sd(double ff) const {
+        return 1.0 / (tau * ff_sd(ff));
+    }
 
-    double q() const { return params.q(); }
-
-    // Find the worst-case time support of the analysis filters, i.e.,
-    // the largest distance in time between a signal sample and a
+    // Find the time support of the filter for direction "d" (analysis
+    // or synthesis) for bandpass band number gbno.  This is the
+    // largest distance in time between a signal sample and a
     // coefficient affected by that sample.
-    double analysis_support() const {
-        // The lowpass filter is the steepest one
-        return analysis_support(band_lowpass());
+    double dir_support(int gbno, int d) const {
+        double s = gaussian_support(time_sd(bandpass_band_ff(gbno)),
+                                   params.max_error);
+        if (d == params.eq_dir) {
+            s *= eq_support_multiplier();
+            // Allow extra support due to non-Gaussian filter shapes
+            // near Nyquist.  Empirically, this is causing roughly
+            // exponential fall-off instead of the Gaussian
+            // exponential-of-square fall-off.
+            // XXX instead of gbno <= 2, should instead check if Gaussian reaches Nyquist
+            if (gbno <= 2) {
+                // The logarithm base does not matter
+                double s_top = log2(params.max_error) / log2(max_error_default) *
+                    time_sd(bandpass_band_ff(gbno)) * 16.00168510978225 / params.overlap;
+                set_max(s, s_top);
+            }
+        }
+        return s;
     }
 
     // Find the time support of the analysis filter for bandpass band
-    // number gbno
-    double analysis_support(double gbno) const {
-        return gaussian_support(time_sd(bandpass_band_ff(gbno)),
-                                params.max_error);
+    // number gbno.
+    double band_analysis_support(int gbno) const {
+        return dir_support(gbno, 0);
     }
 
-    // Ditto for the resynthesis filters.
+    // Find the largest time support of any analysis filter.
+    double analysis_support() const {
+        return dir[0].max_support;
+    }
+
+    // Ditto for the synthesis filters.
+    double band_synthesis_support(int gbno) const {
+        return dir_support(gbno, 1);
+    }
+
     double synthesis_support() const {
-        return analysis_support() * synthesis_support_multiplier();
+        return dir[1].max_support;
     }
 
-    double synthesis_support(double gbno) const {
-        return analysis_support(gbno) * synthesis_support_multiplier();
-    }
-
-    // The synthesis support multiplier, the factor by which the
-    // synthesis filters are wider than the analysis filters in
-    // the time domain.
-    double synthesis_support_multiplier() const {
+    // The equalization support multiplier, a conservative estimate of
+    // the factor by which the filter time domain support increases
+    // due to equalization.
+    double eq_support_multiplier() const {
         if (! params.synthesis)
             return 1.0;
-        // At high ff_min, the top band may be the one with the widest support.
-        if (params.ff_min > 0.25)
-            return 4;
-        if (params.bands_per_octave <= 4)
-            return 2.5;
-        return 2.3;
+        return std::max(2.3, params.scale->eq_support_multiplier());
     }
 
-    // Get the center frequency of bandpass band "gbno", which
-    // need not be a valid bandpass band number; out-of-range
-    // arguments will return extrapolated frequencies based on
-    // the logarithmic band spacing.
+    // Forwarding functions for backwards compatibility
     double bandpass_band_ff(double gbno) const {
-        return exp2(bandpass_band_log2ff(gbno));
+        return params.scale->bandpass_band_ff(gbno);
     }
-
-    // Get the band number of the bandpass band corresponding
-    // to the fractional frequency "ff", as a floating point
-    // number.  This is the inverse of bandpass_band_ff().
     double ff_bandpass_band(double ff) const {
-        return log2ff_bandpass_band(log2(ff));
+        return params.scale->ff_bandpass_band(ff);
+    }
+    double band_q(double band) const {
+        double ff = bandpass_band_ff(band);
+        return ff / (2 * sqrt(log(2)) * ff_sd(ff));
     }
 
-    int choose_plan(const std::vector<ref<plan>> &plans, int64_t size) const
-    {
-        unsigned int i = 0;
-        while (i < plans.size() - 1 && plans[i]->filet_size < size)
-            i++;
-        return i;
-    }
-
+private:
     void
     synthesize_one_slice(int oct, int pno, const coefs<T> &msc,
                          const pod_vector<T> &downsampled,
@@ -1671,44 +2310,51 @@ struct analyzer: public refcounted {
                          pod_vector<C> &buf3  // largest sftsize
                          ) const
     {
-        const plan &plan(*syn_plans[pno]);
+        const auto &plan(dir[1].plans[pno]);
         zone<T> &z = *octaves[oct].z;
         pod_vector<C> &signal(buf0);
-        std::fill(signal.begin(), signal.end(), (T)0);
+        std::fill(signal.begin(), signal.end(), (T) 0);
 
         pod_vector<C> &coefbuf(buf3);
 
         for (unsigned int obno = 0; obno < z.bandparams.size(); obno++) {
             band_params<T> *bp = z.bandparams[obno].get();
-            band_plan<T> *bpl = &bp->syn_plans[pno];
+            band_plan<T> *bpl = &bp->dir[1].plans[pno];
 
             // log2 of the coefficient downsampling factor
             int coef_shift = bp->step_log2;
             coef_index_t ii = t0 >> coef_shift;
 
-            read(msc, bno_merge(oct, obno), ii, ii + bpl->sftsize, coefbuf.data());
-            C *indata = coefbuf.data();
+            read(msc, bno_merge(oct, obno), ii, ii + bpl->sftsize,
+                 coefbuf.data());
 
             pod_vector<C> &sdata(buf2);
 
-            T scale_factor = (T)1 / ((T)params.coef_scale * bpl->sftsize);
-
-            // Apply phase correction, adjust for non-integer center
-            // frequency, and apply scale factor.  Note that phase
-            // must be calculated in double precision.
-
-            // We can't use bp->ff here because in the case of the
-            // lowpass band, it's the cutoff rather than the center.
-            double ff = bpl->center * plan.inv_fftsize_double;
-            double arg = (params.phase == coef_phase::global) ?
-                tau * t0 * ff : 0;
-            C phase_times_scale = C(cos(arg), sin(arg)) * scale_factor;
-            elementwise_product_times_scalar(sdata.data(), indata,
-                                             bpl->shift_kernel_conj.data(),
-                                             phase_times_scale, bpl->sftsize);
+            // Adjust phase for non-integer center frequency and
+            // phase convention, and scale amplitude.
+            // Input is in coefbuf, output is in sdata.
+            if (params.phase == coef_phase::global) {
+                // Phase depends on the buffer start time.
+                // Note the use of double precision for phase values.
+                // We can't use bp->ff here because in the case of the
+                // lowpass band, it's the cutoff rather than the center.
+                double ff = bpl->center * plan.inv_fftsize_double;
+                double arg = tau * t0 * ff;
+                C phase = C(cos(arg), sin(arg));
+                elementwise_product_times_scalar
+                    (sdata.data(), coefbuf.data(),
+                     bpl->dir[1].shift_kernel.data(),
+                     phase, bpl->sftsize);
+            } else {
+                // Phase does not depend on the buffer start time.
+                elementwise_product(sdata.data(), coefbuf.data(),
+                                    bpl->dir[1].shift_kernel.data(),
+                                    bpl->sftsize);
+            }
 
             // Switch to frequency domain
-            bpl->sft->transform(sdata.data());
+            // Input is in sdata, output is back in coefbuf
+            bpl->sft->transform(sdata.data(), coefbuf.data());
 
             // Multiply signal spectrum by frequency-domain dual window,
             // accumulating result in signal.
@@ -1717,293 +2363,51 @@ struct analyzer: public refcounted {
                 int iii = (bpl->fq_offset_int + i) & (plan.fftsize - 1);
                 // Note the ifftshift of the input index, as f=0
                 // appears in the middle of the window
-                C v = sdata[i ^ (bpl->sftsize >> 1)] * bpl->dual_kernel[i];
+                C v = coefbuf[i ^ (bpl->sftsize >> 1)] * bpl->dir[1].kernel[i];
                 // Frequency symmetry
                 signal[iii] += v;
-                if (params.lowpass_version == 2 || ! bp->dc)
+                if (!(bp->ff == 0.0 || bp->ff == 0.5))
                     signal[-iii & (plan.fftsize - 1)] += conj(v);
             }
         }
 
-        if (oct + 1 < (int) n_octaves) {
+        if (oct + 1 < n_octaves) {
             // Upsample the downsampled data from the lower octaves
             pod_vector<C> &sdata(buf2);
-            assert(downsampled.size() == plan.dsparams.sftsize);
-            assert(sdata.size() >= plan.dsparams.sftsize);
-#if GABORATOR_USE_REAL_FFT
-            plan.dsparams.rsft->transform(downsampled.data(), sdata.begin());
-#else
-            // Real to complex
-            std::copy(downsampled.begin(), downsampled.end(), sdata.begin());
-            plan.dsparams.sft->transform(sdata.data());
-#endif
-            for (unsigned int i = 0; i < plan.dsparams.sftsize; i++) {
-                sdata[i] *= plan.dsparams.dual_kernel
-                    [i ^ (plan.dsparams.sftsize >> 1)];
+            assert(downsampled.size() == plan.dsplan.sftsize);
+            assert(sdata.size() >= plan.dsplan.sftsize);
+            plan.dsplan.rsft->transform(downsampled.data(), sdata.begin());
+
+            for (unsigned int i = 0; i < plan.dsplan.sftsize; i++) {
+                sdata[i] *= plan.dsplan.dir[1].kernel
+                    [i ^ (plan.dsplan.sftsize >> 1)];
             }
 
             // This implicitly zero pads the spectrum, by not adding
-            // anything to the middle part. The splitting of the
+            // anything to the middle part.  The splitting of the
             // Nyquist band is per http://dsp.stackexchange.com/
             // questions/14919/upsample-data-using-ffts-how-is-this-
             // exactly-done but should not really matter because there
             // should be no energy there to speak of thanks to the
             // windowing above.
 
-            assert(plan.dsparams.sftsize == plan.fftsize / 2);
+            assert(plan.dsplan.sftsize == plan.fftsize / 2);
             unsigned int i;
-            for (i = 0; i < plan.dsparams.sftsize / 2; i++)
+            for (i = 0; i < plan.dsplan.sftsize / 2; i++)
                 signal[i] += sdata[i];
-            //C nyquist = sdata[i] * (T)0.5;
-            C nyquist = sdata[i] * (T)0.5;
+            C nyquist = sdata[i] * (T) 0.5;
             signal[i] += nyquist;
             signal[i + plan.fftsize / 2] += nyquist;
             i++;
-            for (;i < plan.dsparams.sftsize; i++)
+            for (;i < plan.dsplan.sftsize; i++)
                 signal[i + plan.fftsize / 2] += sdata[i];
         }
 
         // Switch to time domain
-#if GABORATOR_USE_REAL_FFT
         plan.rft->itransform(signal.data(), signal_out);
-#else
-        plan.ft->itransform(signal.data());
-        // Copy real part to output
-        complex2real(signal.begin(), signal.end(), signal_out);
-#endif
     }
 
-private:
-
-    // Analyze a signal segment consisting of any number of samples.
-    // oct is the octave; this is 0 except in recursive calls
-    // real_signal points to the first sample
-    // t0 is the sample time of the first sample
-    // t1 is the sample time of the sample after the last sample
-    // coefficients are added to msc
-
-    void
-    analyze_sliced(buffers<T> &buf, int oct, const T *real_signal,
-                   sample_index_t t0, sample_index_t t1,
-                   double included_ds_support,
-                   coefs<T> &msc) const
-    {
-        assert(t1 >= t0);
-        int pno = choose_plan(anl_plans, t1 - t0);
-        const plan &plan(*anl_plans[pno]);
-
-        // Even though we don't align the FFTs to full filet-size
-        // slices in this code path, we still need to align them to
-        // coefficient samples so that we don't have to do expensive
-        // sub-sample time shifts.  Specifically, we need to align
-        // them to the largest coefficient time step of the octave.
-        // slice_t0 is the sample time of the first sample in the
-        // filet (not the FFT as a whole).
-        zone<T> &z = *octaves[oct].z;
-        sample_index_t slice_t0 = t0 & ~((1 << z.max_step_log2) - 1);
-        //printf("slice t0 = %d\n", (int)slice_t0);
-
-        // Find the number of slices we need to divide the signal into.
-        // We need it ahead of time so that we can size the "downsampled"
-        // array accordingly.
-        uint64_t n_slices = ((t1 - slice_t0) + (plan.filet_size - 1)) / plan.filet_size;
-
-        // The "downsampled" array needs to fit one filet per slice +
-        // the fat on each side, all of half size thanks to downsampling.
-        // Length of each downsampled slice (including padding)
-        uint64_t dstotlen = ((n_slices * plan.filet_size) + (2 * plan.fat_size)) >> 1;
-
-        // The range of sample times covered by the "downsampled" array
-        sample_index_t tmp = slice_t0 - (int)plan.fat_size;
-        assert((tmp & 1) == 0);
-        sample_index_t dst0 = tmp >> 1;
-        sample_index_t dst1 = dst0 + (int64_t)dstotlen;
-
-        // Not all of the "downsampled" array actually contains
-        // nonzero data.  Calculate adjusted bounds to use in the
-        // recursive analysis so that we don't needlessly analyze
-        // zeroes.
-        int ds_support = (int)ceil(ds_time_support - included_ds_support);
-        sample_index_t dst0a = std::max(dst0, (t0 >> 1) - ds_support);
-        sample_index_t dst1a = std::min(dst1, (t1 >> 1) + 1 + ds_support);
-
-        // Buffer for the downsampled signal.  Since the size depends
-        // on the total amount of signal analyzed in this call (being
-        // about half of it), it can't be preallocated, but has to be
-        // dynamically allocated in each call.
-        pod_vector<T> downsampled(dstotlen);
-        // "downsampled" will be added to, not assigned to, so we need
-        // to set it to zero initially.
-        std::fill(downsampled.begin(), downsampled.end(), 0);
-
-        auto slice(buf.template get<T>(5, plan.fftsize));
-        // Clear the fat on both ends (once)
-        std::fill(slice.data(), slice.data() + plan.fat_size, 0);
-        std::fill(slice.data() + slice.size() - plan.fat_size,
-                  slice.data() + slice.size(), 0);
-
-        // For each slice. Note that slice_i counts from 0, not from
-        // the slice index of the first slice.
-        for (uint64_t slice_i = 0; slice_i < n_slices; slice_i++) {
-            if (slice_t0 >= t1)
-                break;
-            sample_index_t slice_t1 = std::min(slice_t0 + plan.filet_size, t1);
-            // Copy into filet part of aligned buffer, possibly zero padding
-            // if the remaining signal is shorter than a full slice.
-            copy_overlapping_zerofill(slice.data() + (int)plan.fat_size,
-                                      plan.filet_size,
-                                      real_signal,
-                                      t0 - slice_t0,
-                                      t1 - slice_t0);
-            // Analyze the slice
-            auto spectrum(buf.template get<C>(1, plan.fftsize));
-#if GABORATOR_USE_REAL_FFT
-            plan.rft->transform(slice.data(), spectrum.data());
-#else
-            // Real to complex
-            auto signal(buf.template get<C>(0, plan.fftsize));
-            std::copy(slice.data(), slice.data() + plan.fftsize, signal.begin());
-            plan.ft->transform(signal.data(), spectrum.data());
-#endif
-            auto tmp(buf.template get<C>(2, plan.sftsize_max));
-            auto coefbuf(buf.template get<C>(4, plan.sftsize_max));
-
-            T scale_factor = (T)params.coef_scale * plan.inv_fftsize_t;
-
-            for (unsigned int obno = 0; obno < z.bandparams.size(); obno++) {
-                band_params<T> *bp = z.bandparams[obno].get();
-                band_plan<T> *bpl = &bp->anl_plans[pno];
-                C *sdata = tmp.data();
-
-                // Multiply a slice of the spectrum by the frequency-
-                // domain window and store in sdata.
-                //
-                // We need to take care not to overrun the beginning or
-                // end of the spectrum - for the dc band, we always
-                // need to wrap around to negative frequencies, and
-                // potentially it could happen with other bands, too,
-                // if they are really wide.  To avoid the overhead of
-                // checking in the inner loop, use a separate slow path
-                // for the rare cases where wrapping happens.
-
-                int start_index = bpl->fq_offset_int;
-                int end_index = bpl->fq_offset_int + bpl->sftsize;
-                if (start_index >= 0 && end_index < (int)((plan.fftsize >> 1) + 1)) {
-                    // Fast path: the slice lies entirely within the
-                    // positive-frequency half of the spectrum (including
-                    // DC and Nyquist).
-                    elementwise_product(sdata,
-                                        spectrum.data() + start_index,
-                                        bpl->kernel.data(),
-                                        bpl->sftsize);
-                } else {
-                    // Slow path
-                    for (size_t i = 0; i < bpl->sftsize; i++)
-                        sdata[i] = get_real_spectrum_coef(spectrum.data(),
-                            (int)(start_index + i), plan.fftsize) * bpl->kernel[i];
-                }
-                // The band center frequency is at the center of the
-                // spectrum slice and at the center of the window, so
-                // it also ends up at the center of sdata.  The center
-                // frequency of the band is considered f=0, so for the
-                // ifft, it should be at index 0, not the center.
-                // Therefore, in principle we should perform an
-                // ifftshift of sdata here before the ifft, but since
-                // the time-domain data are going to be multiplied by
-                // the shift kernel anyway, the ifftshift is baked
-                // into the shift kernel by flipping the sign of every
-                // other element so that it is effectively free.
-
-                // Switch to time domain
-                auto band(buf.template get<C>(3, plan.sftsize_max));
-                bpl->sft->itransform(sdata, band.data());
-
-                // Apply ifftshift, adjust for non-integer center
-                // frequency, correct phase, scale amplitude, and add
-                // to the output coefficients.
-                double ff = bpl->center * plan.inv_fftsize_double;
-                double arg;
-                if (params.phase == coef_phase::global)
-                    arg = -tau * (slice_t0 - plan.fat_size) * ff;
-                else
-                    arg = 0;
-                C phase_times_scale = C(cos(arg), sin(arg)) * scale_factor;
-                elementwise_product_times_scalar(coefbuf.data(), band.data(),
-                                                 bpl->shift_kernel.data(),
-                                                 phase_times_scale,
-                                                 bpl->sftsize);
-                // log2 of the coefficient downsampling factor
-                int coef_shift = bp->step_log2;
-                assert(((slice_t0 - (int)plan.fat_size) & ((1 << coef_shift) - 1)) == 0);
-                coef_index_t ii = (slice_t0 - (int)plan.fat_size) >> coef_shift;
-
-                // Only part of coefbuf contains substantially nonzero
-                // data: that corresponding to the signal interval
-                // t0..t1 + the actual support of the filter for this band.
-                // There's no point adding the zeros to the coefficients,
-                // so trim.
-                int support = (int)ceil(bp->time_support);
-                coef_index_t ii0 = std::max(ii, (t0 - support) >> coef_shift);
-                coef_index_t ii1 = std::min(ii + bpl->sftsize,
-                                            ((t1 + support) >> coef_shift) + 1);
-                add(msc, bno_merge(oct, obno), ii0, ii1, coefbuf.data() + (ii0 - ii));
-            }
-
-            // Downsample
-            if (oct + 1 < (int) n_octaves) {
-                T *downsampled_dst = downsampled.data() +
-                    slice_i * (plan.filet_size >> 1);
-
-                auto sdata(buf.template get<C>(2, plan.sftsize_max));
-                // This is using a larger buffer than we actually need
-                auto ddata(buf.template get<C>(0, plan.sftsize_max));
-                assert(ddata.size() >= plan.dsparams.sftsize);
-                // Extract the low-frequency part of "spectrum" into "sdata"
-                // and multiply it by the lowpass filter frequency response.
-                // This means both positive and negative low frequencies.
-                size_t half_size = plan.dsparams.sftsize >> 1;
-                assert(plan.fftsize - half_size == 3 * half_size);
-#if GABORATOR_USE_REAL_FFT
-                // Positive frequencies
-                elementwise_product(sdata.data(), spectrum.data(),
-                                    plan.dsparams.kernel.data() + half_size,
-                                    half_size);
-                // Nyquist
-                sdata[half_size] = 0;
-                // Use the same buffer as the complex FFT, but as floats
-                T *real_ddata = reinterpret_cast<T *>(ddata.data());
-                plan.dsparams.rsft->itransform(sdata.data(), real_ddata);
-                // Only accumulate nonzero part
-                size_t n = ((slice_t1 - slice_t0) + 2 * (int)plan.fat_size + 1) >> 1;
-                for (size_t i = 0; i < n; i++)
-                    downsampled_dst[i] += real_ddata[i];
-#else
-                // Positive frequencies
-                elementwise_product(sdata.data(), spectrum.data(),
-                                    plan.dsparams.kernel.data() + half_size,
-                                    half_size);
-                // Negative requencies
-                elementwise_product(sdata.data() + half_size,
-                                    spectrum.data() + plan.fftsize - half_size,
-                                    plan.dsparams.kernel.data(), half_size);
-                // Convert to time domain
-                plan.dsparams.sft->itransform(sdata.data(), ddata.data());
-                for (unsigned int i = 0; i < plan.dsparams.sftsize; i++)
-                    downsampled_dst[i] += ddata[i].real();
-#endif
-            }
-
-            // Next slice
-            slice_t0 = slice_t1;
-        }
-
-        // Recurse
-        if (oct + 1 < (int)n_octaves)
-            analyze_sliced(buf, oct + 1, downsampled.data() + (dst0a - dst0),
-                           dst0a, dst1a, ds_time_support / 2, msc);
-    }
-
-    // Resynthesize audio from the coefficients in "msc".  The audio will
+    // Synthesize audio from the coefficients in "msc".  The audio will
     // cover samples from t0 (inclusive) to t1 (exclusive), and is stored
     // starting at *real_signal, which must have room for (t1 - t0)
     // samples.  The octave "oct" is 0 except in recursive calls.
@@ -2013,24 +2417,62 @@ private:
                       sample_index_t t0, sample_index_t t1,
                       T *real_signal) const
     {
-        int pno = choose_plan(syn_plans, t1 - t0);
-        const plan &plan(*syn_plans[pno]);
+        int pno = 0; // For now
+        const auto &plan(dir[1].plans[pno]);
+        unsigned int fat_size = plan.fftsize >> 2;
+        unsigned int filet_size = plan.fftsize >> 1;
 
-        // XXX clean up - no need to pass support arg
-        slice_index_t si0 = plan.affected_slice_b(t0, plan.oct_support);
-        slice_index_t si1 = plan.affected_slice_e(t1, plan.oct_support);
+        const zone<T> &z = *octaves[oct].z;
+
+        // Find indices of first/last slice affected by sample range
+        //
+        // fft number i covers the sample range
+        // t = (i * filetsize .. i * filetsize + (fftsize - 1))
+        // t >= i * filetsize and t < i * filetsize + fftsize
+        // A sample at t affects ffts i where
+        //   i <= t / filetsize and
+        //   i > (t - fftsize) / filetsize
+        // the filet of fft number i covers the sample range
+        // (fat + (i * filetsize) .. fat + (i * filetsize) + (filetsize - 1))
+        //
+        // However, due to the FFT size being rounded up to a power of two,
+        // the outermost parts have near-zero weights and can be ignored;
+        // this is done by adjusting the time values by the width of that
+        // outermost part, which is (fatsize - support)
+
+        int oct_support = z.dir[1].oct_support;
+
+        auto affected_slice_b =
+        [](unsigned int fftsize, int support, sample_index_t i0)
+            -> slice_index_t
+        {
+            return floor_div(i0 - fftsize + (fat_part(fftsize) - support),
+                             filet_part(fftsize)) + 1;
+        };
+
+        auto affected_slice_e =
+        [](unsigned int fftsize, int support, sample_index_t i1)
+            -> slice_index_t
+        {
+            return floor_div(i1 - 1 - (fat_part(fftsize) - support),
+                             filet_part(fftsize)) + 1;
+        };
+
+        slice_index_t si0 = affected_slice_b(plan.fftsize, oct_support, t0);
+        slice_index_t si1 = affected_slice_e(plan.fftsize, oct_support, t1);
 
         // sub_signal holds the reconstructed subsampled signal from
         // the lower octaves, for the entire time interval covered by
         // the slices
-        int sub_signal_len = ((si1 - si0) * plan.filet_size + 2 * plan.fat_size) / 2;
+        int sub_signal_len =
+            ((si1 - si0) * filet_size + 2 * fat_size) / 2;
         pod_vector<T> sub_signal(sub_signal_len);
-        std::fill(sub_signal.begin(), sub_signal.end(), 0);
-        if (oct + 1 < (int)n_octaves) {
-            int64_t sub_t0 = si0 * (plan.filet_size / 2);
+        std::fill(sub_signal.begin(), sub_signal.end(), (T) 0);
+        if (oct + 1 < n_octaves) {
+            int64_t sub_t0 = si0 * (filet_size / 2);
             int64_t sub_t1 = sub_t0 + sub_signal_len;
             // Recurse
-            assert(sub_t1 - sub_t0 == (int64_t)sub_signal.size());
+            assert(sub_t1 - sub_t0 == (int64_t) sub_signal.size());
             synthesize_sliced(oct + 1, msc, sub_t0, sub_t1, sub_signal.data());
         }
 
@@ -2041,19 +2483,19 @@ private:
         pod_vector<C> buf2(plan.sftsize_max);
         pod_vector<C> buf3(plan.sftsize_max);
 
-        pod_vector<T> downsampled(plan.dsparams.sftsize);
+        pod_vector<T> downsampled(plan.dsplan.sftsize);
         pod_vector<T> signal_slice(plan.fftsize);
 
         // For each slice
         for (slice_index_t si = si0; si < si1; si++) {
-            sample_index_t slice_t0 = si * plan.filet_size;
+            sample_index_t slice_t0 = si * filet_size;
 
             // Copy downsampled signal to "downsampled" for upsampling
-            if (oct + 1 < (int) n_octaves) {
-                int bi = (si - si0) * filet_part(plan.dsparams.sftsize);
-                int ei = bi + plan.dsparams.sftsize;
+            if (oct + 1 < n_octaves) {
+                int bi = (si - si0) * filet_part(plan.dsplan.sftsize);
+                int ei = bi + plan.dsplan.sftsize;
                 assert(bi >= 0);
-                assert(ei <= (int)sub_signal.size());
+                assert(ei <= (int) sub_signal.size());
                 std::copy(sub_signal.begin() + bi,
                           sub_signal.begin() + ei,
                           downsampled.begin());
@@ -2063,8 +2505,10 @@ private:
                                  signal_slice.data(), buf0, buf2, buf3);
 
             // Copy overlapping part
-            sample_index_t b = std::max(slice_t0 + plan.fat_size, t0);
-            sample_index_t e = std::min(slice_t0 + plan.fftsize - plan.fat_size, t1);
+            sample_index_t b =
+                std::max(slice_t0 + fat_size, t0);
+            sample_index_t e =
+                std::min(slice_t0 + plan.fftsize - fat_size, t1);
             for (sample_index_t i = b; i < e; i++)
                 real_signal[i - t0] = signal_slice[i - slice_t0];
         }
@@ -2084,10 +2528,122 @@ public:
     void analyze1(const T *real_signal, sample_index_t t0, sample_index_t t1,
                   coefs<T> &msc, int n_threads, int level) const
     {
-        assert(msc.octaves.size() == n_octaves);
         (void)n_threads;
-        buffers<T> buf(fftsize_max, sftsize_max);
-        analyze_sliced(buf, 0, real_signal, t0, t1, 0, msc);
+        analyze2(real_signal, t0, t1, msc, n_threads, level);
+    }
+
+    void analyze2(const T *real_signal, sample_index_t t0, sample_index_t t1,
+                  coefs<T> &msc, int n_threads, int level) const
+    {
+        // XXX split?
+        buffers<T> bufs(fftsize_max, sftsize_max);
+        analyze_sliced(*this, bufs, 0, real_signal, t0, t1, 0.0,
+                       // Spectrum callback
+                       [this, &bufs, &msc]
+                       (int oct,
+                        int pno,
+                        const plan<T> &plan,
+                        C *spectrum,
+                        // buf_t0 is the time of the first sample in
+                        // the buffer whose spectrum we are processing
+                        // (beginning of fat, not filet)
+                        sample_index_t buf_t0,
+                        sample_index_t t0,
+                        sample_index_t t1
+                       )
+        {
+            zone<T> &z = *octaves[oct].z;
+
+            auto tmp(bufs.template get<C>(2, plan.sftsize_max));
+            auto coefbuf(bufs.template get<C>(4, plan.sftsize_max));
+
+            for (unsigned int obno = 0; obno < z.bandparams.size(); obno++) {
+                band_params<T> *bp = z.bandparams[obno].get();
+                band_plan<T> *bpl = &bp->dir[0].plans[pno];
+                C *sdata = tmp.data();
+
+                // Multiply a slice of the spectrum by the frequency-
+                // domain window and store in sdata.
+                //
+                // We need to take care not to overrun the beginning or
+                // end of the spectrum - for the dc band, we always
+                // need to wrap around to negative frequencies, and
+                // potentially it could happen with other bands, too,
+                // if they are really wide.  To avoid the overhead of
+                // checking in the inner loop, use a separate slow path
+                // for the rare cases where wrapping happens.
+
+                int start_index = bpl->fq_offset_int;
+                int end_index = bpl->fq_offset_int + bpl->sftsize;
+                if (start_index >= 0 &&
+                    end_index < (int)((plan.fftsize >> 1) + 1))
+                {
+                    // Fast path: the slice lies entirely within the
+                    // positive-frequency half of the spectrum (including
+                    // DC and Nyquist).
+                    elementwise_product(sdata,
+                                        spectrum + start_index,
+                                        bpl->dir[0].kernel.data(),
+                                        bpl->sftsize);
+                } else {
+                    // Slow path
+                    for (size_t i = 0; i < bpl->sftsize; i++)
+                        sdata[i] = get_real_spectrum_coef(spectrum,
+                            (int)(start_index + i), plan.fftsize) *
+                            bpl->dir[0].kernel[i];
+                }
+                // The band center frequency is at the center of the
+                // spectrum slice and at the center of the window, so
+                // it also ends up at the center of sdata.  The center
+                // frequency of the band is considered f=0, so for the
+                // ifft, it should be at index 0, not the center.
+                // Therefore, in principle we should perform an
+                // ifftshift of sdata here before the ifft, but since
+                // the time-domain data are going to be multiplied by
+                // the shift kernel anyway, the ifftshift is baked
+                // into the shift kernel by flipping the sign of every
+                // other element so that it is effectively free.
+
+                // Switch to time domain
+                auto band(bufs.template get<C>(3, plan.sftsize_max));
+                bpl->sft->itransform(sdata, band.data());
+
+                // Apply ifftshift, adjust phase for non-integer center
+                // frequency and phase convention, and scale amplitude.
+                if (params.phase == coef_phase::global) {
+                    // Phase depends on the buffer start time
+                    double ff = bpl->center * plan.inv_fftsize_double;
+                    double arg = -tau * buf_t0 * ff;
+                    C phase = C(cos(arg), sin(arg));
+                    elementwise_product_times_scalar(coefbuf.data(), band.data(),
+                                                     bpl->dir[0].shift_kernel.data(),
+                                                     phase,
+                                                     bpl->sftsize);
+                } else {
+                    // Phase does not depend on the buffer start time
+                    elementwise_product(coefbuf.data(), band.data(),
+                                        bpl->dir[0].shift_kernel.data(),
+                                        bpl->sftsize);
+                }
+
+                // log2 of the coefficient downsampling factor
+                int coef_shift = bp->step_log2;
+                coef_index_t ii = shift_right_exact(buf_t0, coef_shift);
+
+                // Add the new coefficients to the output coefficients.
+                // Only part of coefbuf contains substantially nonzero
+                // data: that corresponding to the signal interval
+                // t0..t1 + the actual support of the filter for this band.
+                // There's no point adding the zeros to the coefficients,
+                // so trim.
+                int support = (int) ceil(bp->dir[0].time_support);
+                coef_index_t ii0 = std::max(ii, (t0 - support) >> coef_shift);
+                coef_index_t ii1 = std::min(ii + bpl->sftsize,
+                                            ((t1 + support) >> coef_shift) + 1);
+                add(msc, bno_merge(oct, obno), ii0, ii1, coefbuf.data() + (ii0 - ii));
+            }
+        },
+        nop());
     }
 
     // The main synthesis entry point
@@ -2101,12 +2657,21 @@ public:
         synthesize_sliced(0, msc, t0, t1, real_signal);
     }
 
-    bool bno_split(int gbno, int &oct, unsigned int &obno, bool dc) const {
-        return gaborator::bno_split(*cmeta_any, gbno, oct, obno, dc);
+    // Split a global band number "gbno" into an octave number "oct"
+    // and a band number within the octave "obno" per the analysis
+    // octave structure.
+
+    bool bno_split(int gbno, int &oct, unsigned int &obno) const {
+        if (gbno < 0 || gbno >= (int) bands.size())
+            return false;
+        const band_info &bi(bands[gbno]);
+        oct = bi.oct;
+        obno = bi.obno;
+        return true;
     }
 
     int bno_merge(int oct, unsigned int obno) const {
-        return gaborator::bno_merge(*cmeta_any, oct, obno);
+        return obno + octaves[oct].n_bands_above;
     }
 
     // Get the bounds of the range of existing coefficients for all bands,
@@ -2127,31 +2692,41 @@ public:
             int exp = band_scale_exp(band);
             sample_index_t si0 = shift_left(ci0, exp);
             sample_index_t si1 = shift_left(ci1 - 1, exp) + 1;
-            min_si0 = std::min(min_si0, si0);
-            max_si1 = std::max(max_si1, si1);
+            set_min(min_si0, si0);
+            set_max(max_si1, si1);
         }
         si0_ret = min_si0;
         si1_ret = max_si1;
     }
 
+    // XXX shouldn't need both this and band_scale_exp(int)
     unsigned int band_step_log2(int gbno) const {
-        return gaborator::band_step_log2(*cmeta_any, gbno);
+        return band_scale_exp(gbno);
     }
 
     int bandpass_bands_begin() const { return 0; }
-    int bandpass_bands_end() const { return n_bands_total - 1; }
+    int bandpass_bands_end() const { return n_bandpass_bands_total; }
 
     int bands_begin() const { return 0; }
     int bands_end() const { return n_bands_total; }
 
-    int band_lowpass() const { return n_bands_total - 1; }
-    int band_ref() const { return ffref_gbno; }
+    bool has_lowpass_band() const {
+        return params.scale->has_lowpass_band();
+    }
+    int band_lowpass() const {
+        assert(params.scale->has_lowpass_band());
+        return n_bands_total - 1;
+    }
+    int band_ref() const {
+        // This will abort if the scale does not have a reference band
+        return params.scale->band_ref();
+    }
 
     // Get the center frequency of band number gbno as a fractional
     // frequency.  gbno must be a valid band number.  For the lowpass
     // band, this returns zero.
     double band_ff(int gbno) const {
-        if (gbno == band_lowpass())
+        if (params.scale->has_lowpass_band() && gbno == band_lowpass())
             return 0;
         return bandpass_band_ff(gbno);
     }
@@ -2162,7 +2737,9 @@ public:
     // Get the base 2 logarithm of the downsampling factor of
     // band "obno" in octave "oct"
     int band_scale_exp(int oct, unsigned int obno) const {
-        return gaborator::band_scale_exp(*cmeta_any->octaves[oct].z, oct, obno);
+        zone<T> &z = *octaves[oct].z;
+        band_params<T> *bp = z.bandparams[obno].get();
+        return bp->step_log2 + oct;
     }
 
     // Get the base 2 logarithm of the downsampling factor of
@@ -2170,7 +2747,7 @@ public:
     int band_scale_exp(int gbno) const {
         int oct;
         unsigned int obno; // Band number within octave
-        bool r = bno_split(gbno, oct, obno, true);
+        bool r = bno_split(gbno, oct, obno);
         assert(r);
         return band_scale_exp(oct, obno);
     }
@@ -2201,188 +2778,71 @@ public:
         return shift_left((sample_index_t) ceil(ldexp(t, -shift)), shift);
     }
 
-    // Members initialized in the constructor, and listed in
-    // order of initialization
-    parameters params;
-    double band_spacing_log2;
-    double band_spacing;
-    double tuning_log2ff;
-    affine_transform log2ff_bandpass_band;
-    affine_transform bandpass_band_log2ff;
-    unsigned int n_bandpass_bands_total;
-    unsigned int n_bands_top_octave;
-
-    struct plan: public refcounted {
-        plan(const plan &) = delete;
-        plan(analyzer<T> *anl, bool synthesis_, unsigned int fftsize_, double support_):
-            ok(false),
-            synthesis(synthesis_),
-            fftsize(fftsize_),
-            oct_support(support_),
-            sftsize_max(0)
-        {
-            fftsize_log2 = whichp2(fftsize);
-
-            inv_fftsize_double = 1.0 / fftsize;
-            inv_fftsize_t = (T) inv_fftsize_double;
-
-#if GABORATOR_USE_REAL_FFT
-            rft = pool<rfft<C *>, int>::shared.get(fftsize);
-#else
-            ft = pool<fft<C *>, int>::shared.get(fftsize);
-#endif
-            // Set up the downsampling parameters in dsparams.
-
-            // Downsampling is always by a factor of two.
-            // dsparams.sftsize is the size of the FFT used to go back to
-            // the time domain after discarding the top half of the
-            // spectrum.
-            dsparams.sftsize = fftsize >> 1;
-            dsparams.kernel.resize(dsparams.sftsize);
-            if (synthesis)
-                dsparams.dual_kernel.resize(dsparams.sftsize);
-
-            // Use the convolution of a rectangle and a Gaussian.
-            // A piecewise function composed from two half-gaussians
-            // joined by a horizontal y=1 segment is not quite smooth
-            // enough.  Put the passband in the middle.
-            for (int i = 0; i < (int)dsparams.sftsize; i++)
-                dsparams.kernel[i] =
-                    gaussian_windowed_lowpass_1(anl->ds_ff, anl->ds_ff_sd,
-                                                ((double)i / dsparams.sftsize) - 0.5);
-
-            if (synthesis) {
-                // The dual_kernel field of the downsampling pseudo-band holds
-                // the upsampling filter, identical to the downsampling filter
-                // except for amplitude scaling.
-                std::copy(dsparams.kernel.begin(), dsparams.kernel.end(),
-                          dsparams.dual_kernel.begin());
-            }
-            // Prescale the downsampling filter
-            scale_vector(dsparams.kernel, inv_fftsize_double);
-            if (synthesis) {
-                // Prescale the upsampling filter
-                scale_vector(dsparams.dual_kernel, 1.0 / dsparams.sftsize);
-            }
-#if GABORATOR_USE_REAL_FFT
-            dsparams.rsft = pool<rfft<C *>, int>::shared.get(dsparams.sftsize);
-#else
-            dsparams.sft = pool<fft<C *>, int>::shared.get(dsparams.sftsize);
-#endif
-            // It may be possible to reduce the size of the fat from 1/4
-            // of the fftsize, but we need to keep things aligned with the
-            // coefficients, and it needs to be even for downsampling.
-            if (! synthesis) {
-                unsigned int align = 1 << std::max(anl->max_step_log2, 2U);
-                fat_size = (oct_support + (align - 1)) & ~(align - 1);
-                // There must be room for at least one signal sample in each
-                // half of the FFT; it can't be all fat
-                if (!(fat_size < (fftsize >> 1)))
-                    return; // fail
-            } else {
-                fat_size = fftsize >> 2;
-            }
-            filet_size = fftsize - 2 * fat_size;
-
-            // Constructor was successful
-            ok = true;
-        }
-
-        // Index of first slice affected by sample at t0
-
-        // fft number i covers the sample range
-        // t = (i * filetsize .. i * filetsize + (fftsize - 1))
-        // t >= i * filetsize and t < i * filetsize + fftsize
-        // A sample at t affects ffts i where
-        //   i <= t / filetsize and
-        //   i > (t - fftsize) / filetsize
-        // the filet of fft number i covers the sample range
-        // (fat + (i * filetsize) .. fat + (i * filetsize) + (filetsize - 1))
-        //
-        // However, due to the FFT size being rounded up to a power of two,
-        // the outermost parts have near-zero weights and can be ignored;
-        // this is done by adjusting the time values by the width of that
-        // outermost part, which is (fatsize - support)
-
-        slice_index_t affected_slice_b(sample_index_t t0, unsigned int support) const {
-            return floor_div(t0 - fftsize + (fat_part(fftsize) - support), filet_part(fftsize)) + 1;
-        }
-
-        // Index of first slice not affected by sample at t1
-        slice_index_t affected_slice_e(sample_index_t t1, unsigned int support) const {
-            return floor_div(t1 - 1 - (fat_part(fftsize) - support), filet_part(fftsize)) + 1;
-        }
-
-        bool ok;
-        bool synthesis;
-
-        unsigned int fftsize_log2; // log2(fftsize)
-        unsigned int fftsize; // The size of the main FFT, a power of two.
-        unsigned int fat_size;
-        unsigned int filet_size;
-
-        // The width of the widest filter in the time domain, in
-        // octave subsamples
-        unsigned int oct_support;
-
-        double inv_fftsize_double; // 1.0 / fftsize
-        T inv_fftsize_t; // 1.0f / fftsize (if using floats)
-
-        unsigned int sftsize_max; // The size of the largest band FFT, a power of two
-        downsampling_params<T> dsparams;
-
-        // Fourier transform object for transforming a full slice
-#if GABORATOR_USE_REAL_FFT
-        rfft<C *> *rft;
-#else
-        fft<C *> *ft;
-#endif
-    };
-
     // Calculate per-plan, per-band coefficients for plan "pno",
     // a synthesis plan if "syn" is true, otherwise an analysis plan.
 
     void make_band_plans(int pno, bool syn) {
-        std::vector<ref<typename analyzer<T>::plan>> &plans
-            (syn ? syn_plans : anl_plans);
-        plan &plan(*plans[pno].get());
+        const auto &plan(dir[syn].plans[pno]);
 
-        for (int zno = 0; zno < (int)zones.size(); zno++) {
+        for (int zno = 0; zno < (int) zones.size(); zno++) {
             zone<T> *z = zones[zno].get();
 
             make_band_plans_2(z->bandparams, pno, syn, false);
             make_band_plans_2(z->mock_bandparams, pno, syn, true);
 
-            if (plan.synthesis) {
+            if (plan.dir == params.eq_dir) {
                 // Accumulate window power for calculating dual
                 std::vector<T> power(plan.fftsize);
                 // Real bands
                 for (unsigned int i = 0; i < z->bandparams.size(); i++) {
                     band_params<T> *bp = z->bandparams[i].get();
-                    band_plan<T> *bpl = syn ? &bp->syn_plans[pno] : &bp->anl_plans[pno];
+                    band_plan<T> *bpl = &bp->dir[syn].plans[pno];
                     accumulate_power(plan, bp, bpl, power.data());
                 }
                 // Mock bands
                 for (unsigned int i = 0; i < z->mock_bandparams.size(); i++) {
                     band_params<T> *bp = z->mock_bandparams[i].get();
-                    band_plan<T> *bpl = syn ? &bp->syn_plans[pno] : &bp->anl_plans[pno];
+                    band_plan<T> *bpl = &bp->dir[syn].plans[pno];
                     accumulate_power(plan, bp, bpl, power.data());
                 }
 
                 // Calculate duals
-                for (unsigned int obno = 0; obno < z->bandparams.size(); obno++) {
+                for (unsigned int obno = 0;
+                     obno < z->bandparams.size();
+                     obno++)
+                {
                     band_params<T> *bp = z->bandparams[obno].get();
-                    band_plan<T> *bpl = syn ? &bp->syn_plans[pno] : &bp->anl_plans[pno];
+                    band_plan<T> *bpl = &bp->dir[syn].plans[pno];
                     for (unsigned int i = 0; i < bpl->sftsize; i++) {
                         // ii = large-FFT bin number
                         int ii = i + bpl->fq_offset_int;
-                        bpl->dual_kernel[i] /= power[ii & (plan.fftsize - 1)];
+                        bpl->dir[params.eq_dir].kernel[i] /=
+                            power[ii & (plan.fftsize - 1)];
                     }
+#if 0
                     // The analysis kernels are no longer needed
-                    bpl->kernel = std::vector<T>();
-                    bpl->shift_kernel = pod_vector<C>();
+                    bpl->dir[0].kernel = std::vector<T>();
+                    bpl->dir[0].shift_kernel = pod_vector<C>();
+#endif
                 }
-                z->mock_bandparams.clear();
+                //z->mock_bandparams.clear(); // No longer safe, may be needed
+                // by another plan
+            }
+
+            // Scale the kernels
+            for (unsigned int b = 0; b < z->bandparams.size(); b++) {
+                band_params<T> *bp = z->bandparams[b].get();
+                band_plan<T> *bpl = &bp->dir[syn].plans[pno];
+                T scale[2] = {
+                    // Analysis
+                    (T) params.coef_scale * plan.inv_fftsize_t,
+                    // Synthesis
+                    (T) 1 / ((T) params.coef_scale * bpl->sftsize)
+                };
+                for (int d = 0; d < 2; d++) {
+                    for (unsigned int i = 0; i < bpl->sftsize; i++)
+                        bpl->dir[d].kernel[i] *= scale[d];
+                }
             }
         }
     }
@@ -2390,59 +2850,56 @@ public:
     void make_band_plans_2(std::vector<ref<band_params<T>>> &bv, int pno,
                            bool syn, bool mock)
     {
-        std::vector<ref<typename analyzer<T>::plan>> &plans
-            (syn ? syn_plans : anl_plans);
-        plan &plan(*plans[pno].get());
+        auto &plan(dir[syn].plans[pno]);
 
         for (unsigned int obno = 0; obno < bv.size(); obno++) {
             band_params<T> *bp = bv[obno].get();
-            std::vector<band_plan<T>> *bplv = syn ? &bp->syn_plans : &bp->anl_plans;
+            std::vector<band_plan<T>> *bplv = &bp->dir[syn].plans;
             // XXX redundant resizes
-            bplv->resize(plans.size());
+            bplv->resize(dir[syn].plans.size());
             band_plan<T> *bpl = &(*bplv)[pno];
 
             // Note that bp->step_log2 cannot be negative, meaning
             // that the bands can only be subsampled, not oversampled.
             unsigned int sftsize = plan.fftsize >> bp->step_log2;
 
-            // PFFFT has a minimum size
-            sftsize = std::max(sftsize, (unsigned int)GABORATOR_MIN_FFT_SIZE);
+            // Deal with PFFFT's minimum FFT size
+            set_max(sftsize, (unsigned int) GABORATOR_MIN_FFT_SIZE);
 
             bpl->sftsize = sftsize;
             bpl->sftsize_log2 = whichp2(bpl->sftsize);
 
             if (! mock) {
-                plan.sftsize_max = std::max(plan.sftsize_max, bpl->sftsize);
-                bpl->sft = pool<fft<C *>, int>::shared.get(bpl->sftsize);
+                set_max(plan.sftsize_max, bpl->sftsize);
+                bpl->sft = rpool->ft.get(bpl->sftsize);
             }
 
-            bpl->kernel.resize(bpl->sftsize);
-            bpl->shift_kernel.resize(bpl->sftsize);
-            if (plan.synthesis) {
-                bpl->dual_kernel.resize(bpl->sftsize);
-                bpl->shift_kernel_conj.resize(bpl->sftsize);
+            for (int d = 0; d < 2; d++) {
+                bpl->dir[d].kernel.resize(bpl->sftsize);
+                bpl->dir[d].shift_kernel.resize(bpl->sftsize);
             }
 
             if (bp->dc)
                 bpl->center = 0;
             else
                 bpl->center = bp->ff * plan.fftsize;
-            bpl->icenter = (int)rint(bpl->center);
+            bpl->icenter = (int) rint(bpl->center);
             bpl->fq_offset_int = bpl->icenter - (bpl->sftsize >> 1);
 
             // Calculate frequency-domain window kernel, possibly with
             // wrap-around
-            for (unsigned int i = 0; i < bpl->sftsize; i++)
-                bpl->kernel[i] = 0;
+            for (int d = 0; d < 2; d++)
+                for (unsigned int i = 0; i < bpl->sftsize; i++)
+                    bpl->dir[d].kernel[i] = 0;
             // i loops over the kernel, with i=0 at the center.
             // The range is twice the support on each side so that
             // any excess space in the kernel due to rounding up
             // the size to a power of two is filled in with actual
             // Gaussian values rather than zeros.
-            int fq_support = (int)ceil(bp->ff_support * plan.fftsize);
+            int fq_support = (int) ceil(bp->ff_support * plan.fftsize);
             for (int i = - 2 * fq_support; i < 2 * fq_support; i++) {
                 // ii = large-FFT band number of this kernel sample
-                int ii = i + bpl->fq_offset_int + (int)bpl->sftsize / 2;
+                int ii = i + bpl->fq_offset_int + (int) bpl->sftsize / 2;
                 // this_ff = fractional frequency of this kernel sample
                 double this_ff = ii * plan.inv_fftsize_double;
                 // ki = kernel index
@@ -2452,17 +2909,17 @@ public:
                 // to wrap so that it remains smooth.  When sftsize < fftsize,
                 // sftsize is large enough for the support and no wrapping
                 // is needed or wanted.
-                if (bpl->kernel.size() == plan.fftsize && !mock) {
-                    bpl->kernel[ki & (plan.fftsize - 1)] +=
+                if (bpl->sftsize == plan.fftsize && !mock) {
+                    bpl->dir[0].kernel[ki & (plan.fftsize - 1)] +=
                         eval_kernel(&params, bp, this_ff);
-                    if (plan.synthesis)
-                        bpl->dual_kernel[ki & (plan.fftsize - 1)] +=
-                            eval_dual_kernel(&params, bp, this_ff);
+                    bpl->dir[1].kernel[ki & (plan.fftsize - 1)] +=
+                        eval_dual_kernel(&params, bp, this_ff);
                 } else {
-                    if (ki >= 0 && ki < (int)bpl->kernel.size()) {
-                        bpl->kernel[ki] += eval_kernel(&params, bp, this_ff);
-                        if (plan.synthesis)
-                            bpl->dual_kernel[ki] = eval_dual_kernel(&params, bp, this_ff);
+                    if (ki >= 0 && ki < (int) bpl->dir[0].kernel.size()) {
+                        bpl->dir[0].kernel[ki] +=
+                            eval_kernel(&params, bp, this_ff);
+                        bpl->dir[1].kernel[ki] +=
+                            eval_dual_kernel(&params, bp, this_ff);
                     }
                 }
             }
@@ -2472,32 +2929,34 @@ public:
         // frequency adjustment and phase convention adjustment
         for (unsigned int obno = 0; obno < bv.size(); obno++) {
             band_params<T> *bp = bv[obno].get();
-            band_plan<T> *bpl = syn ? &bp->syn_plans[pno] : &bp->anl_plans[pno];
+            band_plan<T> *bpl = &bp->dir[syn].plans[pno];
             for (unsigned int i = 0; i < bpl->sftsize; i++) {
                 double center =
                     (params.phase == coef_phase::global) ? bpl->center : 0;
-                double arg = tau * ((double)i / bpl->sftsize) * -(center - bpl->icenter);
+                double arg = tau * ((double)i / bpl->sftsize) *
+                    -(center - bpl->icenter);
                 C t(cos(arg), sin(arg));
                 // Apply ifftshift of spectrum in time domain
-                bpl->shift_kernel[i] = (i & 1) ? -t : t;
-                if (plan.synthesis)
-                    // Conjugate kernel does not have ifftshift
-                    bpl->shift_kernel_conj[i] = conj(t);
+                bpl->dir[0].shift_kernel[i] = (i & 1) ? -t : t;
+                // Conjugate kernel does not have ifftshift
+                bpl->dir[1].shift_kernel[i] = conj(t);
             }
         }
     }
 
     // Add the power of the kernel in "*bp" to "power"
     void
-    accumulate_power(plan &plan, band_params<T> *bp, band_plan<T> *bpl, T *power) {
+    accumulate_power(const plan<T> &plan, band_params<T> *bp,
+                     band_plan<T> *bpl, T *power)
+    {
         for (unsigned int i = 0; i < bpl->sftsize; i++) {
             // ii = large-FFT bin number
             unsigned int ii = i + bpl->fq_offset_int;
             ii &= plan.fftsize - 1;
             assert(ii >= 0 && ii < plan.fftsize);
-            T p = bpl->kernel[i] * bpl->dual_kernel[i];
+            T p = bpl->dir[0].kernel[i] * bpl->dir[1].kernel[i];
             power[ii] += p;
-            if (params.lowpass_version == 2 || ! bp->dc) {
+            if (!(bp->ff == 0.0 || bp->ff == 0.5)) {
                 unsigned int ni = -ii;
                 ni &= plan.fftsize - 1;
                 power[ni] += p;
@@ -2505,57 +2964,91 @@ public:
         }
     }
 
-    // Create coefficient metadata based on a slice length
-    coefs_meta *make_meta(int slice_len) const {
+    // Create coefficient metadata
+    coefs_meta *make_meta() const {
         coefs_meta *cmeta = new coefs_meta;
-        cmeta->n_octaves = n_octaves;
+        cmeta->slice_len_log2 = 8; // XXX tune
         cmeta->n_bands_total = n_bands_total;
-        cmeta->bands_per_octave = params.bands_per_octave;
-        cmeta->slice_len = slice_len;
-        cmeta->zones.resize(zones.size());
-        for (unsigned int zi = 0; zi < zones.size(); zi++) {
-            zone<T> *z = zones[zi].get();
-            typename zone_coefs_meta::band_vector bv(z->bandparams.size());
-            for (unsigned int i = 0; i < z->bandparams.size(); i++) {
-                unsigned int step_log2 = z->bandparams[i]->step_log2;
-                bv[i].step_log2 = step_log2;
-                bv[i].slice_len_log2 = whichp2(slice_len) - step_log2;
-                bv[i].slice_len = 1 << bv[i].slice_len_log2;
+        cmeta->n_bandpass_bands_total = n_bandpass_bands_total;
+        cmeta->bands.resize(n_bands_total);
+        // Find each contiguous range of bands having the same
+        // coefficient step
+        int band = 0;
+        while (band < (int) n_bands_total) {
+            int band0 = band;
+            int shift = band_step_log2(band0);
+            while (band < (int) n_bands_total &&
+                   (int) band_step_log2(band) == shift)
+            {
+                cmeta->bands[band].oct = (int) cmeta->octaves.size();
+                cmeta->bands[band].obno = band - band0;
+                band++;
             }
-            cmeta->zones[zi].init(bv);
+            int band1 = band;
+            oct_coefs_meta ocm;
+            ocm.cmeta = cmeta;
+            ocm.step_log2 = shift;
+            ocm.n_bands = band1 - band0;
+            ocm.n_bands_above = band0;
+            cmeta->octaves.push_back(ocm);
         }
-        cmeta->octaves.resize(octaves.size());
-        int tbno = 0;
-        for (unsigned int i = 0; i < n_octaves; i++) {
-            cmeta->octaves[i].z = &cmeta->zones[this->octaves[i].z->zno];
-            cmeta->octaves[i].n_bands_above = tbno;
-            tbno += cmeta->octaves[i].z->bands.size();
-        }
+        cmeta->n_octaves = (int) cmeta->octaves.size();
         return cmeta;
     }
 
-    std::vector<octave<T>> octaves; // Per-octave parameters
-    std::vector<ref<zone<T>>> zones;
-    unsigned int max_step_log2;
+    analyzer(const analyzer &) = delete;
+    analyzer &operator=(const analyzer &) = delete;
 
-    std::vector<ref<plan>> anl_plans;
-    std::vector<ref<plan>> syn_plans;
+    // Accessors for analyze_sliced()
 
-    unsigned int n_octaves;
-    unsigned int n_bands_total; // Total number of frequency bands, including DC
+    // Get the number of octaves
+    int get_n_octaves() const {
+        return n_octaves;
+    }
 
-    double top_band_log2ff; // log2 of fractional frequency of the highest-frequency band
-    int ffref_gbno; // Band number of the reference frequency
+    // Get the amount of padding needed in octave "oct"
+    unsigned int fat_size(int oct) const {
+        zone<T> &z = *octaves[oct].z;
+        return z.dir[0].fat_size;
+    }
 
-    // Width of the downsampling filter passband in terms of the
-    // downsampled sample rate (between 0.25 and 0.5)
-    double ds_passband;
-    double ds_ff; // Downsampling filter -6 dB transition frequency
-    double ds_ff_sd; // Downsampling filter standard deviation
-    double ds_time_support; // Downsampling filter time-domain kernel support, each side
+    // Get the minimum alignment needed in octave "oct"
+    int align(int oct) const {
+        zone<T> &z = *octaves[oct].z;
+        return 1 << z.max_step_log2;
+    }
 
+    // Data members
+
+    parameters params;
+    resource_pool<T> my_rpool; // Default FFT pool
+    resource_pool<T> *rpool; // User-selected FFT pool
+    int max_step_log2; // Largest step size of any band
     unsigned int fftsize_max; // Largest FFT size of any plan
     unsigned int sftsize_max; // Largest SFT size of any plan
+    unsigned int n_bandpass_bands_total;
+    unsigned int n_bands_total; // Total number of frequency bands, including DC
+
+    std::vector<band_info> bands;
+    std::vector<octave<T>> octaves; // Per-octave parameters
+    std::vector<ref<zone<T>>> zones;
+
+    // Per-direction part
+    struct {
+        // The largest support of any band, in signal samples.
+        double max_support;
+        // Smallest and largest amount of padding (including
+        // alignment) needed in any zone, in octave subsamples.
+        // Used for sizing the plans to ensure that they cover
+        // the full range of padding used in the different zones.
+        int fat_min;
+        int fat_max;
+        std::vector<plan<T>> plans;
+    } dir[2];
+
+    int n_octaves;
+
+    ds_filter ds; // Downsampling filter
 
     ref<coefs_meta> cmeta_any;
 };
@@ -2571,21 +3064,17 @@ public:
 //  len - number of coefficients to process within the slice
 
 template <class F>
-void foreach_slice(unsigned int sh, coef_index_t i0, coef_index_t i1, F f) {
+void foreach_slice(int sh, coef_index_t i0, coef_index_t i1, F f) {
     // Note that this can be called with i0 > i1 and needs to handle
     // that case gracefully.
     // Band size (power of two)
     int bsize = 1 << sh;
-    // Adjust for t=0 being outside the filet
-    int fatsize = bsize >> 1;
-    i0 -= fatsize;
-    i1 -= fatsize;
     coef_index_t i = i0;
     while (i < i1) {
         // Slice index
         slice_index_t sli = i >> sh;
         // Band vector index
-        unsigned int bvi = i & (bsize - 1);
+        unsigned int bvi = (unsigned int)(i & (bsize - 1));
         unsigned int len = bsize - bvi;
         unsigned int remain = (unsigned int)(i1 - i);
         if (remain < len)
@@ -2595,7 +3084,7 @@ void foreach_slice(unsigned int sh, coef_index_t i0, coef_index_t i1, F f) {
     }
 }
 
-// As foreach_slice, but call the "process_existing_slice" method of
+// Like foreach_slice, but call the "process_existing_slice" method of
 // the given "dest" object for each full or partial slice of
 // coefficients, and/or the "process_missing_slice" method for each
 // nonexistent slice.
@@ -2611,15 +3100,15 @@ struct row_foreach_slice {
     row_foreach_slice(const coefs<T, C> &msc,
                       int oct_, unsigned int obno_):
         oct(oct_), obno(obno_), sc(msc.octaves[oct]),
-        sh(sc.meta->bands[obno].slice_len_log2)
+        sh(sc.ometa->cmeta->slice_len_log2)
     {
-        assert(oct < (int)msc.octaves.size());
+        assert(oct < (int) msc.octaves.size());
     }
 public:
     void operator()(coef_index_t i0, coef_index_t i1, D &dest) const {
         foreach_slice(sh, i0, i1,
             [this, &dest](slice_index_t sli, unsigned int bvi, unsigned int len) {
-                oct_coefs<C> *c = get_existing_coefs(sc, sli);
+                oct_coefs<C> *c = get_existing_ptr(sc, sli);
                 if (c) {
                     dest.process_existing_slice(c->bands[obno] + bvi, len);
                 } else {
@@ -2630,7 +3119,7 @@ public:
     int oct;
     unsigned int obno;
     const sliced_coefs<C> &sc;
-    unsigned int sh;
+    int sh;
 };
 
 // Helper class for row_source
@@ -2653,10 +3142,12 @@ struct writer_dest {
 };
 
 // Retrieve a sequence of coefficients from a row (band) in the
-// spectrogram, with indices ranging from i0 to i1.  The indices can
-// be negative, and can extend outside the available data, in which
-// case zero is returned.  The coefficients are written through the
-// output iterator "output".
+// spectrogram, with indices ranging from i0 to i1.  The coefficients
+// are written through the output iterator "output".
+//
+// The indices can be negative, and can extend outside the available
+// data, in which case coefficients of zero are produced.
+//
 // Template arguments:
 //   T is the spectrogram value type
 //   OI is the output iterator type
@@ -2690,17 +3181,14 @@ struct row_dest {
     row_dest(coefs<T, C> &msc,
              int oct_, unsigned int obno_):
         oct(oct_), obno(obno_), sc(msc.octaves[oct]),
-        sh(sc.meta->bands[obno].slice_len_log2)
+        sh(sc.ometa->cmeta->slice_len_log2)
     {
-        assert(oct < (int)msc.octaves.size());
+        assert(oct < (int) msc.octaves.size());
     }
 public:
     II operator()(coef_index_t i0, coef_index_t i1, II input) const {
         assert(i0 <= i1);
         int bsize = 1 << sh;
-        int fatsize = bsize >> 1;
-        i0 -= fatsize;
-        i1 -= fatsize;
         coef_index_t i = i0;
         while (i < i1) {
             slice_index_t sli = i >> sh;
@@ -2711,7 +3199,7 @@ public:
                 len = remain;
             int bvie = bvi + len;
             // Begin payload
-            oct_coefs<C> *c = &get_or_create_coefs(sc, sli);
+            oct_coefs<C> *c = get_or_create_ptr(sc, sli);
             C *bv = c->bands[obno];
             for (int j = bvi; j < bvie; j++)
                 bv[j] = *input++;
@@ -2734,28 +3222,25 @@ struct row_add_dest {
     row_add_dest(coefs<T, C> &msc,
                  int oct_, unsigned int obno_):
         oct(oct_), obno(obno_), sc(msc.octaves[oct]),
-        sh(sc.meta->bands[obno].slice_len_log2)
+        sh(sc.ometa->cmeta->slice_len_log2)
     {
-        assert(oct < (int)msc.octaves.size());
+        assert(oct < (int) msc.octaves.size());
     }
 public:
     II operator()(coef_index_t i0, coef_index_t i1, II input) const {
         assert(i0 <= i1);
         int bsize = 1 << sh;
-        int fatsize = bsize >> 1;
-        i0 -= fatsize;
-        i1 -= fatsize;
         coef_index_t i = i0;
         while (i < i1) {
             slice_index_t sli = i >> sh;
-            unsigned int bvi = i & (bsize - 1);
+            unsigned int bvi = (unsigned int)(i & (bsize - 1));
             unsigned int len = bsize - bvi;
             unsigned int remain = (unsigned int)(i1 - i);
             if (remain < len)
                 len = remain;
             int bvie = bvi + len;
             // Begin payload
-            oct_coefs<C> *c = &get_or_create_coefs(sc, sli);
+            oct_coefs<C> *c = get_or_create_ptr(sc, sli);
             C *bv = c->bands[obno];
             for (int j = bvi; j < bvie; j++)
                 bv[j] += *input++;
@@ -2784,15 +3269,15 @@ void apply_to_slice(bool create,
                     coefs<T, C0>& coefs0,
                     coefs<T, CI>&... coefsi)
 {
-    b0 = std::max(b0, 0);
-    b1 = std::min(b1, (int)coefs0.meta->n_bands_total);
+    set_max(b0, 0);
+    set_min(b1, (int) coefs0.cmeta->n_bands_total);
     for (int band = b0; band < b1; band++) {
         int oct;
         unsigned int obno;
-        bool valid = gaborator::bno_split(*coefs0.meta, band, oct, obno, true);
+        bool valid = gaborator::bno_split(*coefs0.cmeta, band, oct, obno, true);
         assert(valid);
 
-        int exp = coefs0.meta->octaves[oct].z->bands[obno].step_log2 + oct;
+        int exp = band_step_log2(*coefs0.cmeta, band);
         int time_step = 1 << exp;
 
         coef_index_t ci0 = (st0 + time_step - 1) >> exp;
@@ -2801,23 +3286,23 @@ void apply_to_slice(bool create,
             // Restrict to existing coefficient index range
             coef_index_t cib0, cib1;
             get_band_coef_bounds(coefs0, oct, obno, cib0, cib1);
-            ci0 = std::max(ci0, cib0);
-            ci1 = std::min(ci1, cib1);
+            set_max(ci0, cib0);
+            set_min(ci1, cib1);
         }
-        unsigned int sh = coefs0.meta->octaves[oct].z->bands[obno].slice_len_log2;
+        unsigned int sh = coefs0.cmeta->slice_len_log2;
         sample_index_t st = shift_left(ci0, exp);
         foreach_slice(sh, ci0, ci1,
                       [&](slice_index_t sli, unsigned int bvi,
                           unsigned int len)
         {
             oct_coefs<C0> *c = create ?
-                &get_or_create_coefs(coefs0.octaves[oct], sli) :
-                get_existing_coefs(coefs0.octaves[oct], sli);
+                get_or_create_ptr(coefs0.octaves[oct], sli) :
+                get_existing_ptr(coefs0.octaves[oct], sli);
             if (c) {
                 // p0 points to coefficient from the first set
                 C0 *p0 = c->bands[obno] + bvi;
                 f(band, st, time_step, len, p0,
-                  get_or_create_coefs(coefsi.octaves[oct], sli).bands[obno] + bvi...);
+                  get_or_create_ptr(coefsi.octaves[oct], sli)->bands[obno] + bvi...);
             }
             st += len * time_step;
         });
@@ -2916,52 +3401,82 @@ void apply(const analyzer<T> &, coefs<T> &msc, F f,
         }, INT_MIN, INT_MAX, st0, st1, msc);
 }
 
-template <class T>
-void forget_before(const analyzer<T> &, coefs<T> &msc,
-                   sample_index_t limit, bool clean_cut = false)
+// Forget coefficients before a band-specific limit given as a
+// function "limitf" of the band number.  Note the use of enable_if to
+// avoid matching the template when the limit is independent of the
+// band and given as an integer.  std::is_function might have been
+// clearer than ! std::is_integral but does not match lambdas, and
+// std::is_invocable is in C++17 only.  The return type is void (the
+// default type generated by enable_if when matching).
+//
+// The limit returned by limitf must be non-increasing by band number,
+// i.e., the limit for band n+1 must be the same or earlier as that
+// for band n, for all valid n.
+
+template <class T, class L>
+typename std::enable_if<! std::is_integral<L>::value>::type
+forget_before(const analyzer<T> &, coefs<T> &msc, L limitf,
+              bool clean_cut = false)
 {
     typedef complex<T> C;
     unsigned int n_oct = (unsigned int) msc.octaves.size();
+    int slice_len_log2 = msc.cmeta->slice_len_log2;
+    unsigned int slice_len = 1 << slice_len_log2;
     for (unsigned int oct = 0; oct < n_oct; oct++) {
         sliced_coefs<C> &sc = msc.octaves[oct];
         // Convert limit from samples to slices, rounding down.
-        // This assumes all bands in the octave have the same
-        // time range, as they must.
+        // This relies on the fact that all bands in the octave
+        // have the same time range.
         // First convert samples to coefficients, rounding down
-        int obno = 0; // Any band would do, and band 0 always exists
-        zone_coefs_meta *zmeta = msc.meta->octaves[oct].z;
-        coef_index_t ci = limit >> band_scale_exp(*zmeta, oct, obno);
-        // Then convert coefficients to slices, accounting for
-        // fat and rounding down
-        unsigned int slice_len = zmeta->bands[obno].slice_len;
-        unsigned int slice_len_log2 = zmeta->bands[obno].slice_len_log2;
-        int fat = slice_len >> 1;
-        slice_index_t sli = (ci - fat) >> slice_len_log2;
-        sc.slices.erase_before(sli);
+        oct_coefs_meta *ometa = &msc.cmeta->octaves[oct];
+        int first_band = ometa->n_bands_above;
+        int last_band = ometa->n_bands_above + ometa->n_bands - 1;
+        // Because the limit is non-increasing by band, the first
+        // band has the latest limit, and the last band has the
+        // earliest limit.
+        coef_index_t ci0 = limitf(last_band) >> ometa->step_log2;
+        coef_index_t ci1 = limitf(first_band) >> ometa->step_log2;
+        // Then convert coefficients to slices
+        slice_index_t sli0 = ci0 >> slice_len_log2;
+        slice_index_t sli1 = (ci1 >> slice_len_log2) + 1;
+        sc.slices.erase_before(sli0);
         if (clean_cut) {
-            // Partially erase slice at boundary, if any
-            const ref<oct_coefs<C>> *t = sc.slices.get(sli);
-            if (! t)
-                continue;
-            if (! *t)
-                continue;
-            const oct_coefs<C> &c = **t;
-            unsigned int n_bands = (unsigned int)c.bands.size();
-            for (unsigned int obno = 0; obno < n_bands; obno++) {
-                C *band = c.bands[obno];
-                unsigned int len = sc.meta->bands[obno].slice_len;
-                sample_index_t st = sample_time(*sc.meta, sli, 0, oct, obno);
-                int time_step = 1 << band_scale_exp(*sc.meta, oct, obno);
-                for (unsigned int i = 0; i < len; i++) {
-                    if (st < limit)
-                        band[i] = 0;
-                    else
-                        break;
-                    st += time_step;
+            // Partially erase slice(s) at boundary, if any
+            for (slice_index_t sli = sli0; sli < sli1; sli++) {
+                const auto *t = sc.slices.get(sli);
+                if (! t)
+                    continue;
+                if (! *t)
+                    continue;
+                const oct_coefs<C> &c = **t;
+                unsigned int n_bands = (unsigned int)c.bands.size();
+                int time_step = 1 << ometa->step_log2;
+                for (unsigned int obno = 0; obno < n_bands; obno++) {
+                    C *band = c.bands[obno];
+                    unsigned int len = slice_len;
+                    sample_index_t st =
+                        sample_time(*sc.ometa, sli, 0, oct, obno);
+                    int64_t limit = limitf(bno_merge(*msc.cmeta, oct, obno));
+                    for (unsigned int i = 0; i < len; i++) {
+                        if (st < limit)
+                            band[i] = 0;
+                        else
+                            break;
+                        st += time_step;
+                    }
                 }
             }
         }
     }
+}
+
+// Ditto for a limit independent of the band number, given as an integer
+
+template <class T>
+void forget_before(const analyzer<T> &anl, coefs<T> &msc,
+                   int64_t limit, bool clean_cut = false)
+{
+    return forget_before(anl, msc, [limit](int){ return limit; }, clean_cut);
 }
 
 

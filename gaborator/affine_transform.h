@@ -23,7 +23,7 @@ struct affine_transform {
     double a, b;
 };
 
-// Composition
+// Composition: (a * b)(x) = a(b(x))
 
 static inline affine_transform
 operator *(const affine_transform &a, const affine_transform &b) {

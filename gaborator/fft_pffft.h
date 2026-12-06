@@ -1,7 +1,7 @@
 //
 // Fast Fourier transform using PFFFT
 //
-// Copyright (C) 2017-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2017-2023 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -25,7 +25,47 @@
 #define GABORATOR_PFFFT_CHECK_ALIGN(p) do {} while (0)
 #endif
 
+// The largest buffer we will allocate on the stack, in bytes.
+// Of the supported platforms, the most limited one is
+// OpenBSD, where thread stacks are only 512 kB by default.
+
+#define GABORATOR_MAX_STACK_BUFFER (256 * 1024)
+
 namespace gaborator {
+
+template <class I>
+struct fft {
+};
+
+template <class I>
+struct rfft {
+};
+
+// Conditional buffer: if "size" (in bytes) is larger than
+// GABORATOR_MAX_STACK_BUFFER, the member p points to a
+// buffer of size "size" on the heap, otherwise it is null,
+// meaning the caller should use a stack-allocated buffer.
+
+struct cond_buffer {
+    cond_buffer(size_t size) {
+        if (size > GABORATOR_MAX_STACK_BUFFER) {
+            // Allocate raw uninitialized memory
+            p = ::operator new(size);
+        } else {
+            // Tell caller to allocate on stack
+            p = 0;
+        }
+    }
+    ~cond_buffer() {
+        if (p) {
+            // Free as raw uninitialized memory
+            ::operator delete(p);
+        }
+    }
+    cond_buffer(const cond_buffer &) = delete;
+    cond_buffer &operator=(const gaborator::cond_buffer&) = delete;
+    void *p;
+};
 
 template <>
 struct fft<std::complex<float> *> {
@@ -41,66 +81,33 @@ struct fft<std::complex<float> *> {
     ~fft() {
         pffft_destroy_setup(setup);
     }
+    fft(const fft &) = delete;
+    fft &operator=(const fft &) = delete;
 
     unsigned int size() { return n; }
 
-    // in-place
-    void
-    transform(I a) {
-        pffft_transform_ordered(setup, (float *)a, (float *)a, NULL, PFFFT_FORWARD);
-    }
-
-    void
-    itransform(I a) {
-        pffft_transform_ordered(setup, (float *)a, (float *)a, NULL, PFFFT_BACKWARD);
-    }
-
-    // out-of-place
     void
     transform(CONST_I in, I out) {
         GABORATOR_PFFFT_CHECK_ALIGN(in);
         GABORATOR_PFFFT_CHECK_ALIGN(out);
-        pffft_transform_ordered(setup, (const float *)in, (float *)out, NULL, PFFFT_FORWARD);
+        cond_buffer work(2 * n * sizeof(T));
+        pffft_transform_ordered(setup, (const float *)in, (float *)out,
+				(float *)work.p, PFFFT_FORWARD);
     }
 
     void
     itransform(CONST_I in, I out) {
         GABORATOR_PFFFT_CHECK_ALIGN(in);
         GABORATOR_PFFFT_CHECK_ALIGN(out);
-        pffft_transform_ordered(setup, (const float *)in, (float *)out, NULL, PFFFT_BACKWARD);
+        cond_buffer work(2 * n * sizeof(T));
+        pffft_transform_ordered(setup, (const float *)in, (float *)out,
+				(float *)work.p, PFFFT_BACKWARD);
     }
 
 private:
     // Size of the transform
     unsigned int n;
     PFFFT_Setup *setup;
-};
-
-// Support transforming std::vector<std::complex<float>>::iterator
-
-template <>
-struct fft<std::vector<std::complex<float>>::iterator>:
-    public fft<std::complex<float> *>
-{
-    typedef fft<std::complex<float> *> base;
-    typedef std::vector<std::complex<float>>::iterator I;
-    fft(unsigned int n_): fft<std::complex<float> *>(n_) { }
-    void
-    transform(I a) {
-        base::transform(&(*a));
-    }
-    void
-    itransform(I a) {
-        base::itransform(&(*a));
-    }
-    void
-    transform(I in, I out) {
-        base::transform(&(*in), &(*out));
-    }
-    void
-    itransform(I in, I out) {
-        base::itransform(&(*in), &(*out));
-    }
 };
 
 // Use fftpack for double precision
@@ -117,35 +124,28 @@ struct fft<std::complex<double> *> {
     typedef C::value_type T; // float/double
 
     fft(unsigned int n_): n(n_), wsave(4 * n_ + 15) {
+        // cffti doesn't like n == 0
+        if (n == 0)
+            return;
         cffti(n, wsave.data());
     }
     ~fft() {
     }
+    fft(const fft &) = delete;
+    fft &operator=(const fft &) = delete;
 
     unsigned int size() { return n; }
 
-    // in-place
-    void
-    transform(I a) {
-        cfftf(n, (double *)a, wsave.data());
-    }
-
-    void
-    itransform(I a) {
-        cfftb(n, (double *)a, wsave.data());
-    }
-
-    // out-of-place
     void
     transform(CONST_I in, I out) {
         std::copy(in, in + n, out);
-        transform(out);
+        cfftf(n, (double *) out, wsave.data());
     }
 
     void
     itransform(CONST_I in, I out) {
         std::copy(in, in + n, out);
-        itransform(out);
+        cfftb(n, (double *) out, wsave.data());
     }
 
 private:
@@ -172,15 +172,18 @@ struct rfft<std::complex<float> *> {
     ~rfft() {
         pffft_destroy_setup(setup);
     }
+    rfft(const rfft &) = delete;
+    rfft &operator=(const rfft &) = delete;
 
     unsigned int size() { return n; }
 
-    // out-of-place only
     void
     transform(CONST_RI in, CI out) {
         GABORATOR_PFFFT_CHECK_ALIGN(in);
         GABORATOR_PFFFT_CHECK_ALIGN(out);
-        pffft_transform_ordered(setup, in, (float *) out, NULL, PFFFT_FORWARD);
+        cond_buffer work(2 * n * sizeof(T));
+        pffft_transform_ordered(setup, in, (float *) out,
+				(float *)work.p, PFFFT_FORWARD);
         C tmp = out[0];
 #if GABORATOR_REAL_FFT_NEGATIVE_FQS
         for (unsigned int i = 1; i < (n >> 1); i++)
@@ -195,9 +198,11 @@ struct rfft<std::complex<float> *> {
     itransform(CONST_CI in, RI out) {
         GABORATOR_PFFFT_CHECK_ALIGN(in);
         GABORATOR_PFFFT_CHECK_ALIGN(out);
+        cond_buffer work(2 * n * sizeof(T));
         C tmp = in[0];
         const_cast<CI>(in)[0] = C(tmp.real(), in[n >> 1].real());
-        pffft_transform_ordered(setup, (const float *) in, out, NULL, PFFFT_BACKWARD);
+        pffft_transform_ordered(setup, (const float *) in, out,
+				(float *)work.p, PFFFT_BACKWARD);
         const_cast<CI>(in)[0] = tmp;
     }
 
@@ -205,6 +210,64 @@ private:
     // Size of the transform
     unsigned int n;
     PFFFT_Setup *setup;
+};
+
+// Again use fftpack for double precision
+
+template <>
+struct rfft<std::complex<double> *> {
+    typedef std::complex<double> *CI;
+    typedef const std::complex<double> *CONST_CI;
+    typedef std::iterator_traits<CI>::value_type C; // complex
+    typedef C::value_type T; // float/double
+    typedef T *RI; // Real iterator
+    typedef const T *CONST_RI;
+
+    rfft(unsigned int n_): n(n_), wsave(2 * n_ + 15) {
+        rffti(n, wsave.data());
+#if GABORATOR_REAL_FFT_NEGATIVE_FQS
+        abort(); // Not supported for now
+#endif
+    }
+    ~rfft() {
+    }
+    rfft(const rfft &) = delete;
+    rfft &operator=(const rfft &) = delete;
+
+    unsigned int size() { return n; }
+
+    void
+    transform(CONST_RI in, CI out) {
+        if (n <= 1) {
+            if (n == 0)
+                return;
+            *out = *in;
+            return;
+        }
+        double *dp = (double *) out;
+        std::copy(in, in + n, dp + 1);
+        rfftf(n, (double *) out + 1, wsave.data());
+        dp[0] = dp[1]; // Move DC real part
+        dp[1] = 0.0; // Clear DC imag part
+        dp[n + 1] = 0.0; // Clear Nyquist imag part
+    }
+
+    void
+    itransform(CONST_CI in, RI out) {
+        if (n <= 1) {
+            if (n == 0)
+                return;
+            *out = (*in).real();
+            return;
+        }
+        double *dp = (double *) (const double *) in;
+        dp[1] = dp[0]; // Move DC real part
+        rfftb(n, dp + 1, wsave.data());
+        std::copy(dp + 1, dp + 1 + n, out);
+    }
+    // Size of the transform
+    unsigned int n;
+    std::vector<double> wsave;
 };
 
 #undef GABORATOR_PFFFT_CHECK_ALIGN

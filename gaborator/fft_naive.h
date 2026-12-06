@@ -1,7 +1,7 @@
 //
 // Fast Fourier transform, naive reference implementations
 //
-// Copyright (C) 1992-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 1992-2023 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -17,9 +17,12 @@
 #include <iterator>
 #include <vector>
 
-#include <memory.h>
-
 namespace gaborator {
+
+// The template argument I is the iterator type used for accessing the
+// input and output data.  Typically this is "std::complex<float> *" or
+// "std::complex<double> *", but other types such as stride iterators
+// can also be used.
 
 template <class I>
 struct fft {
@@ -36,25 +39,25 @@ struct fft {
     // bit-reversed order.
     void
     br_transform(I a) {
-            unsigned int i, j, m, n;
-            typename twiddle_vector::iterator wp; // twiddle factor pointer
-            I p, q;
+        unsigned int i, j, m, n;
+        typename twiddle_vector::iterator wp; // twiddle factor pointer
+        I p, q;
 
-            // n is the number of points in each subtransform (butterfly group)
-            // m is the number of subtransforms (butterfly groups), = n_ / n
-            // i is the index of the first point in the current butterfly group
-            // j is the number of the butterfly within the group
+        // n is the number of points in each subtransform (butterfly group)
+        // m is the number of subtransforms (butterfly groups), = n_ / n
+        // i is the index of the first point in the current butterfly group
+        // j is the number of the butterfly within the group
 
-            for (n = 2, m = n_ / 2; n <= n_; n *= 2 , m /= 2) // each stage
-                for (i = 0; i < n_; i += n)  // each butterfly group
-                    for (j = 0, wp = wtab.begin(), p = a + i, q = a + i + n / 2;
-                         j < n / 2;
-                         j++, wp += m, p++, q++)    // each butterfly
-                    {
-                        C temp((*q) * (*wp));
-                        *q = *p - temp;
-                        *p += temp;
-                    }
+        for (n = 2, m = n_ / 2; n <= n_; n *= 2 , m /= 2) // each stage
+            for (i = 0; i < n_; i += n)  // each butterfly group
+                for (j = 0, wp = wtab.begin(), p = a + i, q = a + i + n / 2;
+                     j < n / 2;
+                     j++, wp += m, p++, q++)    // each butterfly
+                {
+                    C temp((*q) * (*wp));
+                    *q = *p - temp;
+                    *p += temp;
+                }
     }
 
     void
@@ -72,31 +75,19 @@ struct fft {
             std::swap(*(a + i), *(a + n_ - i));
     }
 
-    // in-place
     void
-    transform(I a) {
-        bit_reverse(a);
-        br_transform(a);
-    }
-
-    void
-    itransform(I a) {
-        reverse(a);
-        transform(a);
-    }
-
-    // out-of-place
-    // XXX const
-    void
-    transform(I in, I out) {
+    transform(const I in, I out) {
         std::copy(in, in + n_, out);
-        transform(out);
+        bit_reverse(out);
+        br_transform(out);
     }
 
     void
-    itransform(I in, I out) {
+    itransform(const I in, I out) {
         std::copy(in, in + n_, out);
-        itransform(out);
+        reverse(out);
+        bit_reverse(out);
+        br_transform(out);
     }
 
 private:
@@ -129,12 +120,6 @@ private:
 };
 
 // Real FFT
-//
-// This is a trivial implementation offering no performance advantage
-// over a complex FFT.  It is intended as a placeholder to be
-// overridden with a specialization, and as a reference implementation
-// to compare the results of specializations against.
-//
 
 template <class CI>
 struct rfft {
@@ -143,47 +128,77 @@ struct rfft {
     typedef T *RI; // Real iterator
     typedef const T *CONST_RI;
 
-    rfft(unsigned int n): cf(n) { }
-    ~rfft() { }
+    rfft(unsigned int n): n2(n), cf(n >> 1) {
+        twiddle = new C[n];
+        for (size_t i = 0; i < n; i++) {
+            double a = -2 * M_PI * (double) i / (double) n;
+            twiddle[i] = -C((T) 0, (T) 1) * C(cos(a), sin(a));
+        }
+    }
+    ~rfft() {
+        delete [] twiddle;
+    }
 
     void
     transform(CONST_RI in, CI out) {
         size_t n = cf.size();
-        C *tmp = new C[n];
-        C *out_tmp = new C[n];
-        std::copy(in, in + cf.size(), tmp); // Real to complex
-        cf.transform(tmp, out_tmp);
-        delete [] tmp;
+        if (n2 == 1) {
+            out[0] = C(in[0], 0);
+            return;
+        }
+        C *a = new C[n];
+        for (size_t i = 0; i < n; i++)
+            a[i] = C(in[2 * i], in[2 * i + 1]);
+        C *b = new C[n];
+        cf.transform(a, b);
 #if GABORATOR_REAL_FFT_NEGATIVE_FQS
-        std::copy(out_tmp, out_tmp + n, out);
+        size_t end = n * 2;
 #else
-        std::copy(out_tmp, out_tmp + n / 2 + 1, out);
+        size_t end = n + 1;
 #endif
-        delete [] out_tmp;
+        for (size_t i = 0; i < end; i++) {
+            C t0 = b[i & (n - 1)];
+            C t1 = conj(b[-i & (n - 1)]);
+            C t2 = t0 + t1;
+            C t3 = t0 - t1;
+            out[i] = (t2 + t3 * twiddle[i]) * (T) 0.5;
+        }
+        delete [] b;
+        delete [] a;
     }
 
     void
     itransform(CI in, RI out) {
+        if (n2 == 1) {
+            out[0] = in[0].real();
+            return;
+        }
         size_t n = cf.size();
-        // Make sure not to use the negative frequency part of "in",
-        // because it may not be valid.
-        C *in_tmp = new C[n];
-        for (size_t i = 0; i < n / 2 + 1; i++) {
-            in_tmp[i] = in[i];
-        }
-        for (size_t i = 1; i < n / 2; i++) {
-            in_tmp[n - i] = conj(in[i]);
-        }
-        C *tmp = new C[n];
-        cf.itransform(in_tmp, tmp);
+        C *a = new C[n];
         for (size_t i = 0; i < n; i++) {
-            *out++ = tmp[i].real();
+            // From 0 to n - 1, never n
+            C t0 = in[i];
+            // From n to 1, never 0
+            C t1 = std::conj(in[n - i]);
+            C t2 = t0 + t1;
+            C t3 = t0 - t1;
+            // No scaling by 0.5 here because we only accumulate the
+            // positive frequencies.
+            a[i] = (t2 + (t3 * conj(twiddle[i])));
         }
-        delete [] tmp;
-        delete [] in_tmp;
+        C *b = new C[n];
+        cf.itransform(a, b);
+        for (size_t i = 0; i < n; i++) {
+            out[2 * i] = b[i].real();
+            out[2 * i + 1] = b[i].imag();
+        }
+        delete [] b;
+        delete [] a;
     }
 
+    unsigned int n2;
     fft<CI> cf;
+    C *twiddle;
 };
 
 } // Namespace

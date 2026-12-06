@@ -1,7 +1,7 @@
 //
 // Intrusive reference counting smart pointer
 //
-// Copyright (C) 2016-2018 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2016-2023 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -14,8 +14,10 @@ namespace gaborator {
 template <class T> struct ref;
 
 struct refcounted {
-    refcounted() { refcount = 0; }
+    refcounted(): refcount(0) { }
     unsigned int refcount;
+protected:
+    ~refcounted() { }
 };
 
 // Template functions for manual reference counting, without using the
@@ -24,19 +26,20 @@ struct refcounted {
 // object type and invoke operator delete on the base class.
 
 template <class T>
-void incref(T &r) {
-    r.refcount++;
+void incref(T *r) {
+    r->refcount++;
 }
 
 template <class T>
-void decref(T &r) {
-    r.refcount--;
-    if (r.refcount == 0)
-        delete &r;
+void decref(T *r) {
+    r->refcount--;
+    if (r->refcount == 0)
+        delete r;
 }
 
 template <class T>
 struct ref {
+    typedef T element_type;
     ref(): p(0) { }
     ref(T *p_): p(p_) {
         _incref();
@@ -44,7 +47,15 @@ struct ref {
     ref(const ref &o): p(o.p) {
         _incref();
     }
-    ref &operator=(const ref &o) { reset(o.p); return *this; }
+    // Move constructor
+    ref(ref &&o) {
+        p = o.p;
+        o.p = 0;
+    }
+    ref &operator=(const ref &o) {
+        reset(o.p);
+        return *this;
+    }
     ~ref() { reset(); }
     void reset() {
         _decref();
@@ -65,12 +76,12 @@ private:
     void _incref() {
         if (! p)
             return;
-        incref(*p);
+        incref(p);
     }
     void _decref() {
         if (! p)
             return;
-        decref(*p);
+        decref(p);
     }
     T *p;
 };

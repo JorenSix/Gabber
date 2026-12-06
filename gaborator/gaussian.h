@@ -1,7 +1,7 @@
 //
 // The Gaussian and related functions
 //
-// Copyright (C) 2015-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2015-2024 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -9,27 +9,45 @@
 #ifndef _GABORATOR_GAUSSIAN_H
 #define _GABORATOR_GAUSSIAN_H
 
+#include <assert.h>
 #include <math.h>
 
 namespace gaborator {
 
-// A rough approximation of erfc_inv(), the inverse complementary
-// error function.  This is good for arguments in the range 1e-8 to 1,
-// to within a few percent.
+// Approximate erfc_inv(), the inverse complementary error function.
+// The return value is accurate to within 10^-6.
 
-inline float erfc_inv(float x) {
-    return sqrtf(-logf(x)) - 0.3f;
+static inline double erfc_inv(double y) {
+    if (y > 1)
+        return -erfc_inv(2 - y);
+    assert(y >= 0 && y <= 1);
+    // Make an initial guess and refine it using the secant method.
+    double guess = sqrt(-log(y)) - 0.25;
+    double x0 = guess - 0.02;
+    double x1 = guess + 0.02;
+    double x2 = 0;
+    // The loop is only a failsafe; in practice, the break will
+    // always execute before the loop reaches the maximum count.
+    for (int i = 0; i < 10; i++) {
+        double d = erfc(x1) - erfc(x0);
+        x2 = x1 - (erfc(x1) - y) * (x1 - x0) / d;
+        x0 = x1;
+        x1 = x2;
+        if (fabs(x1 - x0) < 1e-6)
+            break;
+    }
+    return x2;
 }
 
 // Gaussian with peak = 1
 
-inline double norm_gaussian(double sd, double x) {
+static inline double norm_gaussian(double sd, double x) {
     return exp(-(x * x) / (2 * sd * sd));
 }
 
 // Gaussian with integral = 1
 
-inline double gaussian(double sd, double x) {
+static inline double gaussian(double sd, double x) {
     double a = 1.0 / (sd * sqrt(2.0 * M_PI));
     return a * norm_gaussian(sd, x);
 }
@@ -100,22 +118,22 @@ double gaussian_value_support_inv(double support, double max_error) {
 static inline
 double gaussian_support(double support, double max_error) {
     return gaussian_area_support(support, max_error);
-};
+}
 
 static inline
 double gaussian_support_inv(double support, double max_error) {
     return gaussian_area_support_inv(support, max_error);
-};
+}
 #else
 static inline
 double gaussian_support(double support, double max_error) {
     return gaussian_value_support(support, max_error);
-};
+}
 
 static inline
 double gaussian_support_inv(double support, double max_error) {
     return gaussian_value_support_inv(support, max_error);
-};
+}
 #endif
 
 } // namespace
