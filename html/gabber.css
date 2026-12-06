@@ -1,6 +1,6 @@
 * {box-sizing:border-box}
 body {margin:0;color:#18253b;background:#f4f6fb;font:14px system-ui,sans-serif;overflow:hidden}
-#viewport {height:100dvh;display:grid;grid-template-columns:minmax(0,1fr) 280px;background:#fff}
+#viewport {height:100dvh;display:grid;grid-template-columns:minmax(0,1fr) 10px var(--settings-width,280px);background:#fff}
 main {min-width:0;min-height:0;display:flex;flex-direction:column}
 header {display:flex;flex-wrap:wrap;align-items:baseline;gap:14px;padding:20px 24px 8px}
 h1 {font-size:21px;margin:0;letter-spacing:-.6px}
@@ -48,11 +48,19 @@ audio {width:100%;height:34px}
     header {padding:12px 16px 0;gap:8px}
     header span {display:none}
     #settings_toggle {display:block;margin-left:auto;padding:7px 9px}
-    aside {position:fixed;right:0;top:0;bottom:0;width:min(280px,90vw);z-index:10;visibility:hidden;transform:translateX(100%);box-shadow:-8px 0 30px #18253b25}
+    aside {position:fixed;right:0;top:0;bottom:0;width:var(--settings-width,min(280px,90vw));z-index:10;visibility:hidden;transform:translateX(100%);box-shadow:-8px 0 30px #18253b25}
     .settings-open aside {visibility:visible;transform:none}
     #settings_close {display:block;padding:2px 8px;font-size:20px}
     #readout {margin:0 16px 8px;font-size:11px}
     .pitch-summary {margin:8px 16px}
     .pitch-summary strong {font-size:23px}
     #recent_pitches {margin:5px 16px 8px}
+}
+
+#splitter {position:relative;cursor:col-resize;touch-action:none;user-select:none;background:#f4f6fb}
+#splitter::after {content:"";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:3px;height:36px;border-radius:3px;background:#adbed8}
+#splitter:hover::after,#splitter:focus-visible::after,#splitter:active::after {background:#1a57cc}
+@media(max-width:720px) {
+    #splitter {display:none}
+    .settings-open #splitter {display:block;position:fixed;top:0;bottom:0;right:var(--settings-width,280px);width:14px;z-index:11}
 }

@@ -190,3 +190,44 @@ function showSettings(show) {
 settingsToggle.addEventListener('click',()=>showSettings(!document.body.classList.contains('settings-open')));
 document.getElementById('settings_close').addEventListener('click',()=>showSettings(false));
 document.addEventListener('keydown',event=>{if(event.key==='Escape' && document.body.classList.contains('settings-open'))showSettings(false);});
+
+const splitter = document.getElementById('splitter');
+const viewport = document.getElementById('viewport');
+const widthKey = 'gabber.settingsWidth';
+let preferredWidth = 280;
+try { preferredWidth = Number(localStorage.getItem(widthKey)) || 280; } catch {}
+
+function resizeSettings(width) {
+    const available = viewport.clientWidth;
+    const max = Math.floor(available * (available <= 720 ? 0.9 : 0.65));
+    const min = Math.min(232, max);
+    const actual = Math.round(Math.max(min, Math.min(max, width)));
+    viewport.style.setProperty('--settings-width', actual + 'px');
+    splitter.setAttribute('aria-valuemin', min);
+    splitter.setAttribute('aria-valuemax', max);
+    splitter.setAttribute('aria-valuenow', actual);
+    splitter.setAttribute('aria-valuetext', actual + ' pixels');
+    return actual;
+}
+function saveWidth() {
+    try { localStorage.setItem(widthKey, preferredWidth); } catch {}
+}
+splitter.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    splitter.setPointerCapture(event.pointerId);
+});
+splitter.addEventListener('pointermove', event => {
+    if (splitter.hasPointerCapture(event.pointerId)) {
+        preferredWidth = resizeSettings(viewport.getBoundingClientRect().right - event.clientX);
+    }
+});
+splitter.addEventListener('lostpointercapture', saveWidth);
+splitter.addEventListener('keydown', event => {
+    const current = Number(splitter.getAttribute('aria-valuenow'));
+    const widths = {ArrowLeft:current + 16, ArrowRight:current - 16, Home:0, End:Infinity};
+    if (!Object.hasOwn(widths,event.key)) return;
+    event.preventDefault();
+    preferredWidth = resizeSettings(widths[event.key]);
+    saveWidth();
+});
+new ResizeObserver(() => resizeSettings(preferredWidth)).observe(viewport);
