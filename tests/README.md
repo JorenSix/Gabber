@@ -32,7 +32,7 @@ and checks the readout, left-side KDE, audio timestamps, and WebGL status.
 `pitch-kde.test.cjs` checks density normalization, Gaussian symmetry, bandwidth and recent weighting.
 
 The KDE uses a Gaussian in absolute MIDI pitch with adjustable sigma (default
-25 cents). It is duration-weighted; the teal curve represents the contribution
+25 cents). It is duration-weighted; the recent curve represents the contribution
 of the last five seconds on the same normalization as the session density.
 
 `visualizer.html` is a minimal microphone-driven view with just Start/Stop and

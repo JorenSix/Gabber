@@ -59,7 +59,7 @@ Gabber by Joren Six at IPEM, Ghent University. The Ghent University BOF funded p
 h2. Views and pitch tracking
 
 * @html/gabber.html@: spectrogram with precise sliders, selectable Hz/MIDI/MIDI-cents units and audio-timed axes.
-* @html/pitch.html@: microphone or local audio-file pitch tracking, Gaborator 3D spectrum with a synchronized pitch trail, and a Gaussian pitch KDE sharing the frequency axis on the left. Smoothing defaults to a 25-cent standard deviation and is adjustable. Teal shows the recent five-second contribution.
+* @html/pitch.html@: microphone or local audio-file pitch tracking, Gaborator 3D spectrum with a synchronized pitch trail, and a Gaussian pitch KDE sharing the frequency axis on the left. Smoothing defaults to a 25-cent standard deviation and is adjustable. Both density outlines turn red near a new detection and cool to blue over five seconds of audio.
 * @html/visualizer.html@: full-window microphone visualizer with a perspective slider and no analyzer axes.
 
 Pitch detection uses a monophonic waveform YIN estimator (55–2000 Hz), independently of Gaborator's constant-Q spectrum. It reports Hz, note, MIDI cents, tuning offset and periodicity; silence and uncertain inputs display no reliable pitch. The spectrum has analysis latency; its pitch trail is aligned by sample timestamps. Audio files stay local in the browser.

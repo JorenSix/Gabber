@@ -67,6 +67,27 @@ class PitchPanel {
         }
         document.getElementById('recent_pitches').textContent = this.trail.map(item => `${name(item.note)} ${item.hz.toFixed(1)} Hz`).join(' · ') || 'No detections yet';
     }
+    pitchAgeGradient(ctx, rect, bins, bandwidth) {
+        const gradient = ctx.createLinearGradient(0, rect.y, 0, rect.y + rect.height);
+        const low = FrequencyAxis.midi(bins[0]);
+        const high = FrequencyAxis.midi(bins[bins.length - 1]);
+        // Use the newest detection within one smoothing bandwidth at each pitch.
+        const first = Math.floor(low * 10), last = Math.ceil(high * 10);
+        const times = new Float64Array(last - first + 1).fill(-Infinity);
+        for (const {midi, time} of this.recent) {
+            const from = Math.max(first, Math.ceil((midi - bandwidth / 100) * 10));
+            const to = Math.min(last, Math.floor((midi + bandwidth / 100) * 10));
+            for (let bin = from; bin <= to; bin++) times[bin - first] = time;
+        }
+        for (let bin = last; bin >= first; bin--) {
+            const age = Math.min(1, Math.max(0, ((this.lastTime ?? 0) - times[bin - first]) / 5));
+            const t = age * age * (3 - 2 * age);
+            const rgb = [240 - 214*t, 31 + 56*t, 23 + 181*t].map(Math.round);
+            const y = Math.max(0, Math.min(1, (high - bin / 10) / (high - low)));
+            gradient.addColorStop(y, 'rgb(' + rgb.join(',') + ')');
+        }
+        return gradient;
+    }
     drawKDE(ctx, rect, bins, kde) {
         const bandwidth = Number(document.getElementById('kde_bandwidth').value) || 25;
         const totalWeight = this.total.reduce((sum,value)=>sum+value,0);
@@ -92,15 +113,16 @@ class PitchPanel {
             }
             ctx.stroke();
         };
-        curve(this.density,'#8fa6ad',1.5);
-        curve(recent,'#147d79',2);
+        const ageColor = this.pitchAgeGradient(ctx, rect, bins, bandwidth);
+        curve(this.density,ageColor,1.5);
+        curve(recent,ageColor,2);
         if(this.current) {
             const y=rect.y+FrequencyAxis.yAt(this.current.hz,rect.height,bins);
-            ctx.strokeStyle='#147d79';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(kde.x,y);ctx.lineTo(kde.x+kde.width,y);ctx.stroke();
+            ctx.strokeStyle='rgb(240,31,23)';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(kde.x,y);ctx.lineTo(kde.x+kde.width,y);ctx.stroke();
         }
         ctx.restore();
         ctx.fillStyle='#52666b';ctx.textAlign='left';ctx.font='10px system-ui';
         ctx.fillText('Density',kde.x,rect.y+rect.height+17);
-        ctx.fillStyle='#147d79';ctx.fillText('Recent 5 s',kde.x,rect.y+rect.height+31);
+        ctx.fillStyle='#52666b';ctx.fillText('Recent 5 s',kde.x,rect.y+rect.height+31);
     }
 }
