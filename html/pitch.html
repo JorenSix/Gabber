@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Gabber · Live pitch tracker</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="gabber.css">
+<script src="js/swissgl.js"></script>
+<script src="js/frequency-axis.js"></script>
+<script src="js/gabber.js"></script>
+</head>
+<body data-pitch="true">
+<div id="viewport">
+<main>
+<header><h1>Pitch tracker</h1><a href="gabber.html">Spectrogram</a><a href="visualizer.html">Visualizer</a><span>Constant-Q spectrogram</span><button id="settings_toggle" aria-controls="settings" aria-expanded="false">Settings</button></header>
+<section title="One dominant pitch at a time, 55–2000 Hz. The teal trace follows detected pitch; the delayed Gaborator spectrum and pitch trail share sample timestamps." class="pitch-summary" aria-label="Live pitch"><strong id="pitch_hz">— Hz</strong><span id="pitch_note">No reliable pitch</span><span id="pitch_detail">55–2000 Hz</span></section>
+<div id="plot" aria-label="Spectrogram: frequency vertically, time horizontally"><canvas id="c"></canvas><canvas id="d"></canvas></div>
+<output aria-live="off" id="readout" aria-label="Frequency under pointer">Hz · move over chart</output>
+<p id="recent_pitches" aria-label="Recent pitch detections">No detections yet</p>
+</main>
+<aside id="settings" aria-label="Settings"><div class="settings-heading"><span>Settings</span><button id="settings_close" aria-label="Close settings">×</button></div>
+<div class="actions"><button id="toggle_audio" class="primary">Start tracking</button><button id="fullscreen" aria-label="Toggle fullscreen">Fullscreen</button></div><p id="status" role="status">Ready</p><div class="tabs" role="tablist" aria-label="Settings">
+<button id="tab_input" role="tab" aria-selected="true" aria-controls="panel_input" tabindex="0" title="Audio source and analysis resolution">Input</button>
+<button id="tab_chart" role="tab" aria-selected="false" aria-controls="panel_chart" tabindex="-1" title="Frequency units and 3D perspective">Chart</button>
+<button id="tab_histogram" role="tab" aria-selected="false" aria-controls="panel_histogram" tabindex="-1" title="Gaussian pitch KDE">Histogram</button>
+</div><section id="panel_input" role="tabpanel" aria-labelledby="tab_input"><div class="source"><label><input id="source_mic" name="source" type="radio" checked> Microphone</label><label><input id="source_file" name="source" type="radio"> Audio file</label><input id="audio_file" type="file" accept="audio/*" aria-label="Choose an audio file"><audio id="file_audio" controls></audio></div><div class="control"><label for="bands_per_octave_slider">Resolution</label><div class="value"><input id="bands_number" type="number" min="4" max="60" step="1" value="60" aria-label="Bins per octave"><span>bins / octave</span></div><input id="bands_per_octave_slider" type="range" min="4" max="60" step="1" value="60" aria-label="Resolution in bins per octave"></div><div class="control"><label title="MIDI note input; Hz is shown alongside. Stop to change analysis settings." for="min_freq_slider">Min frequency</label><div class="value"><input id="min_number" type="number" min="24" max="60" step="1" value="33" aria-label="Minimum frequency MIDI note"><span id="min_freq_value"></span></div><input id="min_freq_slider" type="range" min="24" max="60" step="1" value="33" aria-label="Minimum frequency MIDI note"></div><div class="control"><label title="MIDI note input; available frequencies are limited by the audio sample rate." for="max_freq_slider">Max frequency</label><div class="value"><input id="max_number" type="number" min="62" max="135" step="1" value="108" aria-label="Maximum frequency MIDI note"><span id="max_freq_value"></span></div><input id="max_freq_slider" type="range" min="62" max="135" step="1" value="108" aria-label="Maximum frequency MIDI note"></div></section><section id="panel_chart" role="tabpanel" aria-labelledby="tab_chart" hidden><div class="control"><label for="frequency_unit">Frequency unit</label><select id="frequency_unit"><option value="hz">Hz (logarithmic)</option><option value="midi">MIDI note</option><option value="cents">MIDI cents (100 × note)</option></select></div><div class="control"><label for="perspective_slider">Perspective</label><div class="value"><input id="perspective_number" type="number" min="0" max="100" step="1" value="30" aria-label="Perspective percent"><span>% depth</span></div><input id="perspective_slider" type="range" min="0" max="100" step="1" value="30" aria-label="Perspective percent"></div></section><section id="panel_histogram" role="tabpanel" aria-labelledby="tab_histogram" hidden><div class="control"><label title="Gaussian KDE standard deviation. Smaller values reveal fine pitch differences; larger values smooth pitch jitter." for="kde_bandwidth">Smoothing</label><div class="value"><input id="kde_number" type="number" min="5" max="100" step="5" value="25" aria-label="Gaussian KDE bandwidth in cents"><span>cents · σ</span></div><input id="kde_bandwidth" type="range" min="5" max="100" step="5" value="25" aria-label="Gaussian KDE bandwidth in cents"></div></section></aside>
+</div>
+<script src="js/pitch-kde.js"></script>
+<script src="js/pitch-panel.js"></script>
+<script src="js/gabber-ui.js"></script>
+</body>
+</html>

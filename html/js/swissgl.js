@@ -296,6 +296,8 @@ function createTex2D(gl, {size, format='rgba8', filter='linear', wrap='repeat', 
     tex.update = (size, data)=> {
         const [w, h] = size;
         gl.bindTexture(gl.TEXTURE_2D, tex);
+        // Spectrogram rows can contain an odd number of single-byte bins.
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texImage2D(gl.TEXTURE_2D, 0/*mip level*/,
             internalFormat, w, h, 0/*border*/,
             glformat, type, data/*data*/);

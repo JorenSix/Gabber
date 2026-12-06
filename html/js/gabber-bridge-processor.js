@@ -5461,7 +5461,8 @@ class GabberProcessor extends AudioWorkletProcessor {
 		var ff_max = options.parameterData.ff_max;
 		var ff_ref = options.parameterData.ff_ref;
 
-		this.initialize(sample_rate, bands_per_octave, ff_min , ff_ref, ff_max, overlap)
+		this.analysisDelay = this.initialize(sample_rate, bands_per_octave, ff_min , ff_ref, ff_max, overlap);
+        this.inputSamples = 0
 
 		this.counter = 0;
 
@@ -5503,6 +5504,7 @@ class GabberProcessor extends AudioWorkletProcessor {
 		audioHeap.set(new Uint8Array(audioInputBuffer.buffer));
 
 		var max_bin_index = this.transform(audioHeap.byteOffset,audioInputBuffer.length);
+        this.inputSamples += audioInputBuffer.length;
 
 		if(max_bin_index!=0){
 			//Retrieve the frequency domain data
@@ -5520,11 +5522,14 @@ class GabberProcessor extends AudioWorkletProcessor {
         	  var f = this.bin_centers[fi] //frequency in Hz
 			  var fin = this.ff_min_index - fi;
 
-			  if(m!=0 && fin >= 0 && fin < this.frequencies.length)
+			  if(fin >= 0 && fin < this.frequencies.length)
 			  coefficents.push([t,fi,m,f,fin]);
 			}
 			this.port.postMessage(coefficents);
 		}
+
+        if (this.inputSamples % 2048 === 0)
+            this.port.postMessage({analysis_sample: this.inputSamples - this.analysisDelay - 1});
 
 		//this.gabber._free(audioHeap.byteOffset);
 

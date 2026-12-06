@@ -1,13 +1,13 @@
 () => {
     const g = Object.create(Gabber.prototype);
     Object.assign(g, {microphone: {}, frequencies: Array.from({length:73}, (_,i) => 110*2**(i/12)),
-        transformedFrequencyArray: new Uint8Array(73), bin_centers: [], new_data:false});
-    g.transformedFrequencyArray[24] = 255;
+        historyData: new Uint8Array(73*400), audioContext:{sampleRate:48000}});
+    for(let age=0;age<400;age++) g.historyData[age*73+24]=255;
     const results = [];
     for (const [w,h] of [[320,800],[800,800],[1200,400],[640,1600]]) {
         const c = document.createElement('canvas'); c.width=w; c.height=h;
         const draw = SwissGL(c);
-        for (let i=0;i<400;i++) g.frame(draw,0);
+
         for (const p of [0,.3,1]) {
             const gl=c.getContext('webgl2'); gl.clear(gl.DEPTH_BUFFER_BIT); g.frame(draw,p);
             const bytes=new Uint8Array(w*h*4);

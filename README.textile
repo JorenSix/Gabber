@@ -55,3 +55,13 @@ h2. Credits & Licenses
 To keep the spirit of the Gaborator library, Gabber is also released under AGPL.
 
 Gabber by Joren Six at IPEM, Ghent University. The Ghent University BOF funded project PaPiOM allows me work on these topics.
+
+h2. Views and pitch tracking
+
+* @html/gabber.html@: spectrogram with precise sliders, selectable Hz/MIDI/MIDI-cents units and audio-timed axes.
+* @html/pitch.html@: microphone or local audio-file pitch tracking, Gaborator 3D spectrum with a synchronized pitch trail, and a Gaussian pitch KDE sharing the frequency axis on the left. Smoothing defaults to a 25-cent standard deviation and is adjustable. Teal shows the recent five-second contribution.
+* @html/visualizer.html@: full-window microphone visualizer with a perspective slider and no analyzer axes.
+
+Pitch detection uses a monophonic waveform YIN estimator (55–2000 Hz), independently of Gaborator's constant-Q spectrum. It reports Hz, note, MIDI cents, tuning offset and periodicity; silence and uncertain inputs display no reliable pitch. The spectrum has analysis latency; its pitch trail is aligned by sample timestamps. Audio files stay local in the browser.
+
+The pitch-view interaction and shared-axis KDE are inspired by the "HTML5 spectrogram with pitch estimation":https://0110.be/posts/HTML5_spectrogram_on_canvas_with_pitch_estimation.
