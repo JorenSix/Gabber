@@ -1,7 +1,7 @@
 //
 // A vector class without default-initialization, for "plain old data"
 //
-// Copyright (C) 2016-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2016-2023 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -28,15 +28,9 @@ struct pod_vector {
         b = e = 0;
     }
     explicit pod_vector(size_t size_) {
-        // Allocate raw uninitialized memory
-        b = static_cast<T *>(::operator new(size_ * sizeof(T)));
-        e = b + size_;
+        allocate(size_);
     }
-    ~pod_vector()
-#if __cplusplus >= 201103L
-    noexcept
-#endif
-    {
+    ~pod_vector() noexcept {
         _free();
     }
     void swap(pod_vector &x) {
@@ -60,11 +54,8 @@ struct pod_vector {
         b = n;
         e = n + new_size;
     }
-    pod_vector(const pod_vector &a)
-
-    {
-        b = new T[a.size()];
-        e = b + a.size();
+    pod_vector(const pod_vector &a) {
+        allocate(a.size());
         std::copy(a.b, a.e, b);
         //if (size()) fprintf(stderr, "pod_vector cc %d\n", (int)size());
     }
@@ -72,14 +63,12 @@ struct pod_vector {
         _free();
         b = e = 0;
     }
-#if __cplusplus >= 201103L
     pod_vector(pod_vector&& x) noexcept:
         b(x.b), e(x.e)
     {
         x.b = x.e = 0;
         //if (size()) fprintf(stderr, "pod_vector mv %d\n", (int)size());
     }
-#endif
     pod_vector &operator=(const pod_vector &a) {
         if (&a == this)
             return *this;
@@ -90,7 +79,6 @@ struct pod_vector {
         //if (size()) fprintf(stderr, "pod_vector =  %d\n", (int)size());
         return *this;
     }
-#if __cplusplus >= 201103L
     pod_vector &operator=(pod_vector &&x) noexcept {
         if (&x == this)
             return *this;
@@ -100,8 +88,12 @@ struct pod_vector {
         x.b = x.e = 0;
         return *this;
     }
-#endif
 private:
+    void allocate(size_t n) {
+        // Allocate raw uninitialized memory
+        b = static_cast<T *>(::operator new(n * sizeof(T)));
+        e = b + n;
+    }
     void _free() {
         // Free as raw uninitialized memory
         ::operator delete(b);

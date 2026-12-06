@@ -19,6 +19,8 @@ If you have a device with a microphone, go to the "Gabber live demo":https://011
 
 h2. Contents of this repository & Building
 
+Gabber vendors Gaborator 2.1. The release source and checksum are recorded in @gaborator/UPSTREAM.md@. The bridge retains the version 1 compatible constant-Q configuration.
+
 * An "AudioWorklet":https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet to bridge the Web Audio API with the WASM library.
 * A bit of C++ which makes calling the library from javascript more straightforward.
 * A visualisation with WebGL2 which shows the transform efficiently.

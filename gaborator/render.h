@@ -1,13 +1,15 @@
 //
 // Rendering of spectrogram images
 //
-// Copyright (C) 2015-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2015-2023 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
 
 #ifndef _GABORATOR_RENDER_H
 #define _GABORATOR_RENDER_H
+
+#include <memory.h>
 
 #include "gaborator/gaborator.h"
 #include "gaborator/resample2.h"
@@ -27,7 +29,7 @@ unsigned int float2pixel_8bit(T val) {
     // of a negative number; those can arise from bicubic
     // interpolation.  While we're at it, let's also skip the gamma
     // correction for small numbers that will round to zero anyway,
-    // and especially denormals which could rigger GCC bug target/83240.
+    // and especially denormals which could trigger GCC bug target/83240.
     static const T almost_zero = 1.0 / 65536;
     if (val < almost_zero)
         val = 0;
@@ -43,7 +45,7 @@ unsigned int float2pixel_8bit(T val) {
 
 // Magnitude
 
-template<class T>
+template <class T>
 struct complex_abs_fob {
     T operator()(const complex<T> &c) {
         return complex_abs(c);
@@ -55,8 +57,14 @@ struct complex_abs_fob {
 // T -> f() -> OI::value_type
 
 template <class F, class OI, class T>
-struct transform_output_iterator: public std::iterator<std::output_iterator_tag, T> {
+struct transform_output_iterator {
+    // Iterator traits
+    typedef std::output_iterator_tag iterator_category;
     typedef T value_type;
+    typedef std::ptrdiff_t difference_type;
+    typedef T* pointer;
+    typedef T& reference;
+
     transform_output_iterator(F f_, OI output_): f(f_), output(output_) { }
     transform_output_iterator<F, OI, T>& operator=(T v) {
         *output++ = f(v);
@@ -147,7 +155,7 @@ OI render_line(const analyzer<T> &anl,
 
     int oct;
     unsigned int obno; // Band number within octave
-    bool clip = ! bno_split(*msc.meta, gbno, oct, obno, false);
+    bool clip = ! bno_split(*msc.cmeta, gbno, oct, obno, false);
     if (clip) {
         for (sample_index_t i = i0; i < i1; i++)
             *output++ = (T)0;
@@ -157,8 +165,8 @@ OI render_line(const analyzer<T> &anl,
         abs_rowsource(msc, oct, obno, normf);
 
     // Scale by the downsampling factor of the band
-    int scale_exp = band_scale_exp(*msc.octaves[oct].meta, oct, obno);
-    RESAMPLER x_resampler(zoom_p2(xf, -scale_exp));
+    int scale_exp = band_step_log2(*msc.cmeta, gbno);
+    RESAMPLER x_resampler(zoom_p2_src(xf, -scale_exp));
     output = x_resampler(abs_rowsource, i0, i1, output);
     return output;
 }
@@ -228,10 +236,15 @@ struct transverse_source {
 };
 
 template <class I>
-struct stride_iterator: public std::iterator
-    <std::forward_iterator_tag, typename std::iterator_traits<I>::value_type>
-{
+struct stride_iterator {
     typedef typename std::iterator_traits<I>::value_type T;
+    // Iterator traits
+    typedef std::forward_iterator_tag iterator_category;
+    typedef T value_type;
+    typedef std::ptrdiff_t difference_type;
+    typedef T* pointer;
+    typedef T& reference;
+
     stride_iterator(I it_, size_t stride_): it(it_), stride(stride_) { }
     T& operator*() { return *it; }
     stride_iterator<I>& operator++() {
@@ -245,10 +258,6 @@ struct stride_iterator: public std::iterator
     }
     I it;
     size_t stride;
-};
-
-struct updated_nop {
-    void operator()(int64_t x0, int64_t x1, int64_t y0, int64_t y1) { }
 };
 
 // Render a two-dimensional image with scaling in both the horizontal
@@ -271,7 +280,7 @@ struct updated_nop {
 // are updated, the time range being from inc_i0 (inclusive) to inc_i1
 // (exclusive).  The updated parts of the image consist of zero or
 // more non-overlapping rectangles; to find out what those are, pass a
-// function "update" which will be called will each rectangle in turn
+// function "update" which will be called with each rectangle in turn
 // after it has been updated.
 
 // For non-incremental rendering, pass inc_i0 = INT64_MIN and inc_i1 =
@@ -282,7 +291,7 @@ struct updated_nop {
 
 template <class OI, class T, class C, class NORMF = complex_abs_fob<T>,
     class RESAMPLER = lanczos2_pow2_resampler,
-    class UPDATEDF = updated_nop>
+    class UPDATEDF = nop>
 void render_incremental(
     const analyzer<T> &anl,
     const coefs<T, C> &msc,
@@ -293,13 +302,13 @@ void render_incremental(
     OI output,
     int64_t output_stride,
     NORMF normf = complex_abs_fob<T>(),
-    UPDATEDF updated = updated_nop())
+    UPDATEDF updated = nop())
 {
     assert(xi1 >= xi0);
     assert(yi1 >= yi0);
     assert(inc_i1 >= inc_i0);
 
-    // The data type to reasmple
+    // The data type to resample
     typedef typename NORMF::return_type RST;
 
     // Vertical resampler
@@ -328,12 +337,12 @@ void render_incremental(
         y_resampler.support(y, y, ysi0, ysi1);
         int64_t band = ysi1;
         // Clamp the band to the valid range
-        band = std::max(band, (int64_t)anl.bandpass_bands_begin());
-        band = std::min(band, (int64_t)anl.bandpass_bands_end() - 1);
+        set_max(band, (int64_t)anl.bandpass_bands_begin());
+        set_min(band, (int64_t)anl.bandpass_bands_end() - 1);
 
         // Find the analysis support in the time (x) dimension,
         // in signal samples
-        double support = anl.analysis_support(band);
+        double support = anl.band_analysis_support((int) band);
         // Convert from signal samples to coefficient samples
         int scale_exp = anl.band_scale_exp((int)band);
 
@@ -341,7 +350,7 @@ void render_incremental(
         // support, and map it back to pixel space to find the
         // affected pixel range, taking the resampler support
         // into account.
-        RESAMPLER x_resampler(zoom_p2(x_xf, -scale_exp));
+        RESAMPLER x_resampler(zoom_p2_src(x_xf, -scale_exp));
         int64_t ceil_support = ceil(support);
 
         // inv_support() calculates both sides of the support at once,
@@ -360,17 +369,17 @@ void render_incremental(
         if (inc_i0 == INT64_MIN) {
             adj_x0 = xi0;
         } else {
-            adj_x0 = std::max(xi0, adj_x0);
+            set_max(adj_x0, xi0);
             // Don't let width go negative
-            adj_x0 = std::min(adj_x0, xi1);
+            set_min(adj_x0, xi1);
         }
 
         if (inc_i1 == INT64_MAX) {
             adj_x1 = xi1;
         } else {
-            adj_x1 = std::min(xi1, adj_x1);
+            set_min(adj_x1, xi1);
             // Don't let width go negative
-            adj_x1 = std::max(adj_x1, adj_x0);
+            set_max(adj_x1, adj_x0);
         }
 
         assert(adj_x0 <= adj_x1);
@@ -423,7 +432,7 @@ void render_incremental(
     // the support also varies; use the largest resampling factor of
     // any band to get the worst-case support.
     int worstcase_band = anl.bandpass_bands_end() - 1;
-    RESAMPLER x_resampler(zoom_p2(x_xf, -anl.band_scale_exp(worstcase_band)));
+    RESAMPLER x_resampler(zoom_p2_src(x_xf, -anl.band_scale_exp(worstcase_band)));
     int64_t xsi0, xsi1;
     x_resampler.support(xi0, xi1, xsi0, xsi1);
 

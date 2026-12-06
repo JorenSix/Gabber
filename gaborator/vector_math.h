@@ -1,7 +1,7 @@
 //
 // Vector math operations
 //
-// Copyright (C) 2016-2018 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2016-2021 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -16,6 +16,13 @@
 #endif
 
 #include <complex>
+
+// Use __restrict__ where supported
+#if defined(__GNUC__) || defined(__clang__)
+#define GABORATOR_RESTRICT __restrict__
+#else
+#define GABORATOR_RESTRICT
+#endif
 
 namespace gaborator {
 
@@ -66,9 +73,9 @@ std::complex<float> complex_mul(std::complex<float> a_,
 
 template <class T, class U, class V>
 static inline void
-elementwise_product_naive(T *r,
-                          U *a,
-                          V *b,
+elementwise_product_naive(T *GABORATOR_RESTRICT r,
+                          U *GABORATOR_RESTRICT a,
+                          V *GABORATOR_RESTRICT b,
                           size_t n)
 {
     for (size_t i = 0; i < n; i++)
@@ -77,9 +84,9 @@ elementwise_product_naive(T *r,
 
 template <class T, class U, class V, class S>
 static inline void
-elementwise_product_times_scalar_naive(T *r,
-                                       U *a,
-                                       V *b,
+elementwise_product_times_scalar_naive(T *GABORATOR_RESTRICT r,
+                                       U *GABORATOR_RESTRICT a,
+                                       V *GABORATOR_RESTRICT b,
                                        S s,
                                        size_t n)
 {
@@ -90,12 +97,13 @@ elementwise_product_times_scalar_naive(T *r,
 // I is the input complex data type, O is the output data type
 template <class I, class O>
 static inline void
-complex_magnitude_naive(I *inv,
-                        O *outv,
+complex_magnitude_naive(I *GABORATOR_RESTRICT inv,
+                        O *GABORATOR_RESTRICT outv,
                         size_t n)
 {
     for (size_t i = 0; i < n; i++)
-        outv[i] = std::sqrt(inv[i].real() * inv[i].real() + inv[i].imag() * inv[i].imag());
+        outv[i] = std::sqrt(inv[i].real() * inv[i].real() +
+                            inv[i].imag() * inv[i].imag());
 }
 
 #if GABORATOR_USE_SSE3_INTRINSICS
@@ -297,5 +305,7 @@ complex_magnitude(I *inv,
 #endif // ! USE_SSE3_INTINSICS
 
 } // namespace
+
+#undef GABORATOR_RESTRICT
 
 #endif

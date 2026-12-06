@@ -1,7 +1,7 @@
 //
 // Pool of shared objects
 //
-// Copyright (C) 2015-2018 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2015-2022 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -15,8 +15,8 @@ namespace gaborator {
 
 // The "pool" class is for sharing FFT objects so that we don't
 // create multiple FFTs of the same size.  It could also be used
-// to share objects of some other class T where we don't want to
-// create multiple Ts with the same K.
+// to share objects of some other class T where we wish to avoid
+// creating multiple Ts with the same K.
 
 template <class T, class K>
 struct pool {
@@ -27,7 +27,8 @@ struct pool {
         }
     }
     T *get(const K &k) {
-        std::pair<typename m_t::iterator, bool> r = m.insert(std::make_pair(k, (T *)0));
+        std::pair<typename m_t::iterator, bool> r =
+            m.insert(std::make_pair(k, (T *)0));
         if (r.second) {
             // New element was inserted
             assert((*(r.first)).second == 0);
@@ -36,11 +37,7 @@ struct pool {
         return (*r.first).second;
     }
     m_t m;
-    static pool shared;
 };
-
-template <class T, class K>
-pool<T, K> pool<T, K>::shared;
 
 } // namespace
 

@@ -1,7 +1,7 @@
 //
 // Fast resampling by powers of two
 //
-// Copyright (C) 2016-2021 Andreas Gustafsson.  This file is part of
+// Copyright (C) 2016-2021, 2024 Andreas Gustafsson.  This file is part of
 // the Gaborator library source distribution.  See the file LICENSE at
 // the top level of the distribution for license information.
 //
@@ -55,7 +55,10 @@ namespace gaborator {
 
 struct p2_transform {
     p2_transform(int e_, int64_t origin_): e(e_), origin(origin_) { }
-    // Convert a linear transform into a p2_transform
+    // Convert an affine transform into a p2_transform.
+    // The affine transform must be representable as a
+    // p2_transform, meaning xf.a must be a power of two,
+    // and the origin must be an integer.
     p2_transform(affine_transform xf) {
         int exp;
         double m = frexp(xf.a, &exp);
@@ -68,16 +71,20 @@ struct p2_transform {
     int64_t origin;
 };
 
-// Scale a transform by a power of two
-
-static inline p2_transform
-zoom_p2(p2_transform xf, int e) {
-    return p2_transform(xf.e + e, xf.origin);
-}
+// Scale a transform by a power of two, around the origin
+// of the destination space
 
 static inline affine_transform
-zoom_p2(affine_transform xf, int e) {
+zoom_p2_dst(affine_transform xf, int e) {
     return affine_transform(ldexp(xf.a, e), xf.b);
+}
+
+// Scale a transform by a power of two, around the origin
+// of the source space
+
+static inline affine_transform
+zoom_p2_src(affine_transform xf, int e) {
+    return affine_transform(ldexp(xf.a, e), ldexp(xf.b, e));
 }
 
 // Resample data from "source", generating a view between indices
@@ -211,11 +218,11 @@ OI resample2_p2xf(const S &source, p2_transform xf,
 // As above, but taking an affine_transform.
 
 template <class S, class OI>
-OI resample2(const S &source, affine_transform lxf,
+OI resample2(const S &source, affine_transform axf,
              int64_t i0, int64_t i1,
              bool interpolate, OI out)
 {
-    p2_transform xf(lxf);
+    p2_transform xf(axf);
     typedef typename std::iterator_traits<OI>::value_type T;
     gaborator::pod_vector<T> data(i1 - i0);
     T *p = data.data();
@@ -230,23 +237,23 @@ OI resample2(const S &source, affine_transform lxf,
 // XXX this should take an "interpolate" argument so we don't
 // return an unnecessarily large support when interpolation is off
 
-inline void
-resample2_support(affine_transform lxf, int64_t i0, int64_t i1,
+static inline void
+resample2_support(affine_transform axf, int64_t i0, int64_t i1,
                   int64_t &si0_ret, int64_t &si1_ret)
 {
-    p2_transform xf(lxf);
+    p2_transform xf(axf);
     int margin = 2;
     if (xf.e > 0) {
         // Note code duplication wrt resample2_p2xf().
         // Also note tail recursion.
         int64_t si0 = i0 * 2 - margin + 1;
         int64_t si1 = i1 * 2 + margin;
-        resample2_support(zoom_p2(lxf, -1),
+        resample2_support(zoom_p2_dst(axf, -1),
                           si0, si1, si0_ret, si1_ret);
     } else if (xf.e < 0) {
         int64_t si0 = (i0 >> 1) - margin;
         int64_t si1 = ((i1 - 1) >> 1) + margin + 1;
-        resample2_support(zoom_p2(lxf, +1),
+        resample2_support(zoom_p2_dst(axf, +1),
                           si0, si1, si0_ret, si1_ret);
     } else {
         si0_ret = xf.origin + i0;
@@ -257,22 +264,22 @@ resample2_support(affine_transform lxf, int64_t i0, int64_t i1,
 // Inverse of the above, more or less: calculate the range of
 // destination indices that depend on a given range of source indices.
 
-inline void
-resample2_inv_support(affine_transform lxf, int64_t si0, int64_t si1,
+static inline void
+resample2_inv_support(affine_transform axf, int64_t si0, int64_t si1,
                       int64_t &i0_ret, int64_t &i1_ret)
 {
-    p2_transform xf(lxf);
+    p2_transform xf(axf);
     // Conservative
     int margin = 2;
     if (xf.e > 0) {
         int64_t di0, di1;
-        resample2_inv_support(zoom_p2(lxf, -1),
+        resample2_inv_support(zoom_p2_dst(axf, -1),
                               si0, si1, di0, di1);
         i0_ret = di0 >> 1;
         i1_ret = (di1 >> 1) + 1;
     } else if (xf.e < 0) {
         int64_t di0, di1;
-        resample2_inv_support(zoom_p2(lxf, +1),
+        resample2_inv_support(zoom_p2_dst(axf, +1),
                               si0, si1, di0, di1);
         i0_ret = di0 * 2 - margin + 1;
         i1_ret = di1 * 2 + margin;
