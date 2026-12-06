@@ -82,19 +82,23 @@ input{width: 100%}
     let midiKeyStart = 48.0;
     let midiKeyStop = 132.0;
     let perspective = 0.3;
-    let midiKeyRange = midiKeyStop - midiKeyStart;
     
     const canvas = document.getElementById('c');
     const glslCtx = SwissGL(canvas);
 
     var gabber = null;
 
-    function adjustCanvas() {
+    function resizeCanvases() {
         const dpr = window.devicePixelRatio || 1;
-        const w = Math.round(canvas.clientWidth*dpr), h=Math.round(canvas.clientHeight*dpr);
-        if (canvas.width != w || canvas.height != h) {
-            canvas.width = w; canvas.height = h;
+        for (const surface of [canvas, labelsCanvas]) {
+            const width = Math.round(surface.clientWidth * dpr);
+            const height = Math.round(surface.clientHeight * dpr);
+            if (surface.width !== width || surface.height !== height) {
+                surface.width = width;
+                surface.height = height;
+            }
         }
+        labelsContext.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
     function fullscreen() {
@@ -103,9 +107,8 @@ input{width: 100%}
         if (f) f.apply(viewport);
     }
     
-    function render(t) {
-        adjustCanvas();
-        adjustLabelCanvas();
+    function render() {
+        resizeCanvases();
         if(gabber !=null)
             gabber.frame(glslCtx, perspective);
         if (lastPointer) drawMouseLabel(lastPointer);
@@ -137,19 +140,7 @@ input{width: 100%}
     var labelsCanvas = document.getElementById("d");
     var labelsContext = labelsCanvas.getContext("2d");
 
-    function midiKeyToHz(midiKey){
-        return 440.0 * Math.pow(2,(midiKey-69)/12)
-    }
-
-    function adjustLabelCanvas(){
-        const dpr = window.devicePixelRatio || 1;
-        const w = Math.round(labelsCanvas.clientWidth*dpr), h=Math.round(labelsCanvas.clientHeight*dpr);
-        if (labelsCanvas.width != w || labelsCanvas.height != h) {
-            labelsCanvas.width = w; labelsCanvas.height = h;
-        }
-        labelsContext.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    adjustLabelCanvas();
+    resizeCanvases();
 
     let lastPointer = null;
     requestAnimationFrame(render);
@@ -167,7 +158,6 @@ input{width: 100%}
     min_freq_slider.addEventListener('input',(e) => {
         min_freq_value.innerHTML = e.target.value;
         midiKeyStart= parseFloat(e.target.value);
-        midiKeyRange = midiKeyStop - midiKeyStart;
     });
 
     let max_freq_slider = document.getElementById('max_freq_slider');
@@ -175,7 +165,6 @@ input{width: 100%}
     max_freq_slider.addEventListener('input',(e) => {
         max_freq_value.innerHTML = e.target.value;
         midiKeyStop= parseFloat(e.target.value);
-        midiKeyRange = midiKeyStop - midiKeyStart; 
     });
 
     let perspective_slider = document.getElementById('perspective_slider');
@@ -189,20 +178,10 @@ input{width: 100%}
     bands_per_octave_slider.value = bandsPerOctave;
     bands_per_octave_value.textContent = bandsPerOctave;
     window.addEventListener('mousemove', e => { lastPointer = e; drawMouseLabel(e); }, false);
-    window.addEventListener("resize", adjustLabelCanvas);
-
-    function getMousePos(canvas, evt) {
-        var rect = canvas.getBoundingClientRect();
-        return {
-          x: evt.clientX - rect.left,
-          y: evt.clientY - rect.top
-        };
-    }
 
     function drawMouseLabel(e) {
-        var pos = getMousePos(labelsCanvas, e);
-        let posx = pos.x;
-        let posy = pos.y;
+        const rect = labelsCanvas.getBoundingClientRect();
+        const posy = e.clientY - rect.top;
 
         labelsContext.clearRect(0, 0, labelsCanvas.clientWidth,labelsCanvas.clientHeight);
         labelsContext.beginPath();
@@ -216,7 +195,7 @@ input{width: 100%}
         labelsContext.lineTo(labelsCanvas.clientWidth,  posy);
         labelsContext.stroke();
 
-        const currentFrequencyInHz = FrequencyAxis.hzAt(posy, labelsCanvas.getBoundingClientRect().height,
+        const currentFrequencyInHz = FrequencyAxis.hzAt(posy, rect.height,
             gabber && gabber.frequencies);
         if (currentFrequencyInHz === null) return;
         const currentMidiKey = 69 + 12 * Math.log2(currentFrequencyInHz / 440);
