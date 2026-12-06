@@ -40,7 +40,7 @@ perspective controls. Perspective uses an oblique projection so depth is visible
 while frequency stays aligned with the shared Y axis.
 
 `browser-depth.js` verifies that the perspective slider changes rendered pixels
-and that the shader draws the teal pitch trace. `history.test.cjs` also checks
+and that the pitch trace cools from red to blue over five seconds. `history.test.cjs` also checks
 interpolation of sparse low-frequency coefficients without replacing real zero
 coefficients, plus audio-clock progression during silence. The worklet must send
 zero coefficients too; otherwise interpolation cannot distinguish zero energy

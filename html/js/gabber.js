@@ -211,7 +211,8 @@ class Gabber {
                 c = mix(c, vec3(0.55, 0.65, 0.66), 0.35 * depth);
             float pitch = pitches(vec2(0.5, (UV.y * 399.0 + 0.5) / 400.0)).r;
             if (pitch >= 0.0 && abs(UV.x - pitch) < 2.0 / float(View.w))
-                c = vec3(0.05, 0.6, 0.48);
+                c = mix(vec3(0.94, 0.12, 0.09), vec3(0.10, 0.34, 0.80),
+                        smoothstep(0.0, 5.0, seconds));
             out0 = vec4(c, 1.0);
         }`);
         
