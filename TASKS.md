@@ -9,7 +9,7 @@ Constraints: retain analyzer resolution and magnitude processing; Hz always visi
 - [x] Implement audio-timed history and shared unit/tick calculations.
 - [x] Implement controls, axes, responsive plot and readout.
 - [x] Run regression and Chrome MCP checks; inspect UI.
-- [ ] Commit, push, and open stacked PR.
+- [x] Commit, push, and open stacked PR: https://github.com/JorenSix/Gabber/pull/5
 
 ## Added: pitch tracking page
 - [x] Add microphone/file source support and waveform pitch detector; retain Gaborator spectrum.
