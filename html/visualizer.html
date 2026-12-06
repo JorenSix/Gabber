@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gabber · 3D background visualizer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff;overflow:hidden;font:13px system-ui;color:#253c63}canvas{display:block;width:100vw;height:100dvh}.toolbar{position:fixed;top:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;padding:10px 14px;background:#ffffffdf;border:1px solid #d5e0f1;border-radius:5px;max-width:95vw;white-space:nowrap}input{width:160px;accent-color:#1a57cc}button{background:#194da8;color:white;border:0;border-radius:3px;padding:8px 12px;cursor:pointer}output{min-width:34px}#status{position:fixed;bottom:16px;left:16px;font-size:12px;max-width:90vw}@media(max-width:500px){input{width:100px}.toolbar{gap:7px;padding:8px}label{font-size:12px}}
+</style>
+<script src="js/swissgl.js"></script><script src="js/gabber.js"></script>
+</head>
+<body>
+<canvas id="view" aria-label="Gaborator 3D audio visualizer"></canvas>
+<div class="toolbar"><label for="perspective">Perspective</label><input id="perspective" type="range" min="0" max="100" value="75"><output id="depth">75%</output><button id="start">Start</button></div>
+<div id="status" role="status">Start to use the microphone.</div>
+<script>
+const canvas=document.getElementById('view'), draw=SwissGL(canvas);
+const slider=document.getElementById('perspective'), depth=document.getElementById('depth');
+const button=document.getElementById('start'), status=document.getElementById('status');
+let session=null;
+slider.addEventListener('input',()=>{depth.value=slider.value+'%';});
+button.addEventListener('click',()=>{
+    if(session){session.free();session=null;draw.reset();button.textContent='Start';status.textContent='';return;}
+    button.textContent='Stop';status.textContent='Allow microphone access…';
+    const active=new Gabber(33,120,36,(state,message)=>{
+        if(session!==active)return;
+        if(state==='error'){session=null;button.textContent='Start';status.textContent=message;}
+        else status.textContent='';
+    });
+    session=active;
+});
+function frame(){
+    const ratio=devicePixelRatio||1,w=Math.round(canvas.clientWidth*ratio),h=Math.round(canvas.clientHeight*ratio);
+    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+    session?.frame(draw,Number(slider.value)/100);
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

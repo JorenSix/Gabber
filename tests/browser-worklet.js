@@ -8,7 +8,7 @@ async () => {
         let metadata=null, bad=0, error=null, sums=[], counts=[];
         node.onprocessorerror=()=>{error='Audio processor failed';};
         node.port.onmessage=e=>{
-            if(!Array.isArray(e.data)){metadata=e.data;return;}
+            if(!Array.isArray(e.data)){if(e.data.bin_centers)metadata=e.data;return;}
             for(const [t,b,m,hz,i] of e.data){
                 if(!metadata || i<0 || i>=metadata.frequencies.length)bad++;
                 if(t>sampleRate/2 && t<sampleRate*1.5){
