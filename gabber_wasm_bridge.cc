@@ -25,18 +25,20 @@ extern "C" {
 
 		buf = new std::vector<float>();
 
-		//converts frequency (ff_max) in hertz to the number of bands above the min frequency
-		//the ceil is used to end up at a full band 
-
-		int interesting_bands = ceil(bands_per_octave * log(ff_max/ff_min)/log(2.0f));
-
-		//since bands are ordered from high to low we are only interested in lower bands:
-		//fs/2.0 is the nyquist frequency
-		int total_bands = ceil(bands_per_octave * log(fs/2.0/ff_min)/log(2.0f));
-		max_band = total_bands -1;
-
-		anal_support = (int64_t) ceil(analyzerRef->analysis_support());
-		min_band = total_bands - interesting_bands - 1;
+        // Bandpass indices are high-to-low; the end is exclusive.
+        min_band = analyzerRef->bandpass_bands_end();
+        max_band = min_band - 1;
+        for (int band = analyzerRef->bandpass_bands_begin();
+             band < analyzerRef->bandpass_bands_end(); ++band) {
+            double hz = analyzerRef->band_ff(band) * fs;
+            if (hz >= ff_min && hz <= std::min(ff_max, fs / 2)) {
+                min_band = std::min(min_band, band);
+                max_band = std::max(max_band, band);
+            }
+        }
+        int interesting_bands = std::max(0, max_band - min_band + 1);
+        int total_bands = analyzerRef->bandpass_bands_end();
+        anal_support = (int64_t) ceil(analyzerRef->analysis_support());
 
 		std::cout << "Gabber: Initialize" <<
 			"\n\tsample rate: "  << fs << "Hz" <<
@@ -60,11 +62,10 @@ extern "C" {
 	}
 
 	int bandcenters(float* band_centers, int band_centers_size){
-		int max_band = analyzerRef->bandpass_bands_end();
-		for(int i = 0 ; i <= max_band ; i++){
-			band_centers[i]=analyzerRef->band_ff(i) * sample_rate;
-		}
-		return max_band;
+        int count = std::min(band_centers_size, analyzerRef->bandpass_bands_end());
+        for (int i = 0; i < count; ++i)
+            band_centers[i] = analyzerRef->band_ff(i) * sample_rate;
+        return count;
 	}
 	 
 
@@ -95,7 +96,7 @@ extern "C" {
 						output_index++;
 					}
             	},
-            	min_band, max_band,
+				min_band, max_band + 1,
             	t_in - (int)anal_support,
             	t_in - (int)anal_support + (int)full_audio_block_size,
             	*(coefsRef)

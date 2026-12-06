@@ -27,6 +27,7 @@ canvas {
     z-index: 100;
     top:0;
     left:0;
+    pointer-events: none;
     background: none
 }
 
@@ -39,15 +40,18 @@ fieldset{
     z-index: 200;
     color: black;
 }
+#viewport {width:100vw; height:100vh; position:relative;}
 label{display: block;}
 input{width: 100%}
 </style>
 
 <script src='js/swissgl.js'></script>
+<script src='js/frequency-axis.js'></script>
 <script src='js/gabber.js'></script>
 
 </head>
 <body>
+<div id="viewport">
 
 <fieldset>
 
@@ -59,7 +63,7 @@ input{width: 100%}
     <input type="range" id="max_freq_slider" name="max_freq_slider" value="132" min="62" max="135">
 
   
-    <button id="toggle_audio">Start</button>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<button title="fullscreen" onclick="fullscreen()"">Fullscreen</button>
+    <button id="toggle_audio">Start</button>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<button title="fullscreen" onclick="fullscreen()">Fullscreen</button>
 
     <hr>
 
@@ -69,6 +73,7 @@ input{width: 100%}
 </fieldset>
 <canvas id="c"></canvas>
 <canvas id="d"></canvas>
+</div>
 <script>
     'use strict';
 
@@ -85,22 +90,25 @@ input{width: 100%}
     var gabber = null;
 
     function adjustCanvas() {
-        const dpr = 1;//devicePixelRatio;
-        const w = canvas.clientWidth*dpr, h=canvas.clientHeight*dpr;
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.round(canvas.clientWidth*dpr), h=Math.round(canvas.clientHeight*dpr);
         if (canvas.width != w || canvas.height != h) {
             canvas.width = w; canvas.height = h;
         }
     }
 
     function fullscreen() {
-        const f = canvas.requestFullscreen || canvas.webkitRequestFullscreen;
-        if (f) f.apply(canvas);
+        const viewport = document.getElementById("viewport");
+        const f = viewport.requestFullscreen || viewport.webkitRequestFullscreen;
+        if (f) f.apply(viewport);
     }
     
     function render(t) {
         adjustCanvas();
+        adjustLabelCanvas();
         if(gabber !=null)
             gabber.frame(glslCtx, perspective);
+        if (lastPointer) drawMouseLabel(lastPointer);
         requestAnimationFrame(render);
     }
 
@@ -113,8 +121,12 @@ input{width: 100%}
         } else {
             gabber.free();
             gabber = null;
+            glslCtx.reset();
             button.innerText="Start";
         }
+        [bands_per_octave_slider, min_freq_slider, max_freq_slider].forEach(slider => {
+            slider.disabled = gabber !== null;
+        });
     }
 
     const button = document.getElementById('toggle_audio');
@@ -130,15 +142,17 @@ input{width: 100%}
     }
 
     function adjustLabelCanvas(){
-        const dpr = 1;//devicePixelRatio;
-        const w = labelsCanvas.clientWidth*dpr, h=canvas.clientHeight*dpr;
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.round(labelsCanvas.clientWidth*dpr), h=Math.round(labelsCanvas.clientHeight*dpr);
         if (labelsCanvas.width != w || labelsCanvas.height != h) {
             labelsCanvas.width = w; labelsCanvas.height = h;
         }
+        labelsContext.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     adjustLabelCanvas();
 
-    render();
+    let lastPointer = null;
+    requestAnimationFrame(render);
 
 
     let bands_per_octave_slider = document.getElementById('bands_per_octave_slider');
@@ -172,7 +186,9 @@ input{width: 100%}
     });
 
 
-    window.addEventListener('mousemove', drawMouseLabel, false);
+    bands_per_octave_slider.value = bandsPerOctave;
+    bands_per_octave_value.textContent = bandsPerOctave;
+    window.addEventListener('mousemove', e => { lastPointer = e; drawMouseLabel(e); }, false);
     window.addEventListener("resize", adjustLabelCanvas);
 
     function getMousePos(canvas, evt) {
@@ -188,7 +204,7 @@ input{width: 100%}
         let posx = pos.x;
         let posy = pos.y;
 
-        labelsContext.clearRect(0, 0, labelsCanvas.width,labelsCanvas.height);
+        labelsContext.clearRect(0, 0, labelsCanvas.clientWidth,labelsCanvas.clientHeight);
         labelsContext.beginPath();
 
         labelsContext.fillStyle = 'black';
@@ -197,12 +213,13 @@ input{width: 100%}
         labelsContext.lineWidth=2;
         labelsContext.setLineDash([5, 7]);
         labelsContext.moveTo(0,  posy);
-        labelsContext.lineTo(labelsCanvas.width,  posy);
+        labelsContext.lineTo(labelsCanvas.clientWidth,  posy);
         labelsContext.stroke();
 
-        var percent = posy / labelsCanvas.height;
-        var currentMidiKey = midiKeyStart + (1-percent) * midiKeyRange;
-        var currentFrequencyInHz = midiKeyToHz(currentMidiKey);
+        const currentFrequencyInHz = FrequencyAxis.hzAt(posy, labelsCanvas.getBoundingClientRect().height,
+            gabber && gabber.frequencies);
+        if (currentFrequencyInHz === null) return;
+        const currentMidiKey = 69 + 12 * Math.log2(currentFrequencyInHz / 440);
 
         labelsContext.font = '20px "Arial"';
         // Draw the value.
@@ -212,7 +229,7 @@ input{width: 100%}
         labelsContext.fillText(Number(currentFrequencyInHz).toFixed(2), 78 ,  55);
 
         labelsContext.textAlign = 'left';
-        labelsContext.fillText("Midicent", 83,25)
+        labelsContext.fillText("MIDI note", 83,25)
         labelsContext.fillText("Hz", 83 ,  55);
 
     }

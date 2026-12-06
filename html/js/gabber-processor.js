@@ -38,33 +38,18 @@ class GabberProcessor extends AudioWorkletProcessor {
 
 		this.counter = 0;
 
-		var max_bands = 50*7*2*2;
-
-		// Get data byte size, allocate memory on Emscripten heap, and get pointer
-		var input_bands_bytes =  max_bands * 4;
-		var input_bands_ptr = this.gabber._malloc(input_bands_bytes*6);
-
-		var band_center_heap = new Float32Array(this.gabber.HEAPF32.buffer, input_bands_ptr, input_bands_bytes );
-		//band_center_heap.set(new Float32Array(audioInputBuffer.buffer));
-
-		var max_band_index = this.bandcenters(band_center_heap.byteOffset,max_bands);
-
-		this.bin_centers=[];
-
-		this.sendBinCenters=false;
-
-		for( var i = 0 ; i < max_band_index ; i++){
-			console.log("Band index", i," frequency " , band_center_heap[i], "Hz");
-			this.bin_centers[i]=band_center_heap[i];
-      		if(band_center_heap[i] >= ff_max ){
-        		this.ff_max_index = i;
-      		}
-		}
-
-
-		this.ff_min_index = max_band_index - 1;
-		console.log("Min band index", this.ff_min_index,", max band index" , this.ff_max_index);
-		this.gabber._free(band_center_heap.byteOffset);
+        const capacity = 4096;
+        const ptr = this.gabber._malloc(capacity * 4);
+        const count = this.bandcenters(ptr, capacity);
+        this.bin_centers = Array.from(new Float32Array(this.gabber.HEAPF32.buffer, ptr, count));
+        this.gabber._free(ptr);
+        const selected = this.bin_centers.map((hz, index) => ({hz, index}))
+            .filter(b => b.hz >= ff_min && b.hz <= Math.min(ff_max, sample_rate / 2));
+        if (selected.length < 2) throw new Error('Frequency range requires at least two bins');
+        this.ff_max_index = selected[0].index;
+        this.ff_min_index = selected[selected.length - 1].index;
+        this.frequencies = selected.reverse().map(b => b.hz);
+        this.sendBinCenters = false;
 
 		this.inputAudioBytes = 128 * 4 * 1000;
     	this.inputAudioPtr = this.gabber._malloc(this.inputAudioBytes);
@@ -73,12 +58,13 @@ class GabberProcessor extends AudioWorkletProcessor {
 	process(inputs,outputs,parameters){
 		//mono first channel
 		var audioInputBuffer = inputs[0][0];
+        if (!audioInputBuffer) return true;
 
 		//send the bin center info on the first buffer.
 		if(!this.sendBinCenters){
 			this.port.postMessage({'ff_max_index': this.ff_max_index, 
         'ff_min_index': this.ff_min_index,
-        'bin_centers' : this.bin_centers});
+        'bin_centers' : this.bin_centers, 'frequencies': this.frequencies});
 		
 			this.sendBinCenters = true;
 		}
@@ -105,9 +91,9 @@ class GabberProcessor extends AudioWorkletProcessor {
 			  var m  =   frequencyData[i+2] // magnitude value
 
         	  var f = this.bin_centers[fi] //frequency in Hz
-			  var fin = (this.ff_min_index - this.ff_max_index) - (fi - this.ff_max_index);
+			  var fin = this.ff_min_index - fi;
 
-			  if(m!=0)
+			  if(m!=0 && fin >= 0 && fin < this.frequencies.length)
 			  coefficents.push([t,fi,m,f,fin]);
 			}
 			this.port.postMessage(coefficents);
